@@ -5277,6 +5277,7 @@ impl Host {
         if !crate::shadow::cards() {
             return None;
         }
+        let _timed = crate::card_small::Sending::start();
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
@@ -5343,6 +5344,7 @@ impl Host {
             whole,
             own,
         } = take;
+        let _timed = crate::card_small::Sending::start();
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -9937,7 +9939,9 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let took = started.elapsed();
+        let us = took.as_micros() as u64;
+        crate::card_small::refreshed(shadow.refresh_kind(), took.as_nanos() as u64, copied as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -10939,6 +10943,7 @@ impl Meter {
         frame_times_line(&mut self.intervals);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
+        crate::card_small::frames(u64::from(self.frames));
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
@@ -11287,6 +11292,11 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+            }
+            // The small ones apart, and refreshes by kind, over the last five
+            // seconds (`crate::card_small`, docs/card-buffers.md).
+            if let Some(line) = crate::card_small::line(crate::shadow::min_kb()) {
+                tracing::info!("{line}");
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(

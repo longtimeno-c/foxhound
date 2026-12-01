@@ -52,7 +52,8 @@ fn first() -> usize {
 }
 
 /// Starts the thread that makes the buffers, once. Called when the first title buffer of any
-/// size gets a copy in the card's memory ([`want_card`]), which is in a run's first second:
+/// size is about to get a copy in the card's memory (through [`want_card`] when copies of
+/// [`SIZE`] go there too, `VICTORY_CARD_BUFFERS_MIN_KB=64`), which is in a run's first second:
 /// the store is full long before the first frame with a scene (started at the first buffer of
 /// [`SIZE`], as until run v1q of 2026-11-27, it was 46 s into the run and 2 s before that
 /// frame: 1,806 of its 3,674 buffers were still made when asked for).
@@ -133,7 +134,9 @@ fn fill() {
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
         let (more_shared, more_card) = (shared < want, card < want && card_room);
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            // (Without buffers on the card wanted, those the CPU maps alone: copies of the
+            // title's buffers of 64 KiB do not go to the card, `crate::shadow::card_room_for`.)
+            if !said && shared >= want && (card >= want || !card_room) {
                 said = true;
                 tracing::info!(
                     "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
