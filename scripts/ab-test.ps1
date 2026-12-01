@@ -64,8 +64,9 @@ $presets = [ordered]@{
     'card-unset'    = @{ VICTORY_CARD_BUFFERS_MIN_KB = '0' }
     'card-64'       = @{ VICTORY_CARD_BUFFERS_MIN_KB = '64' }
     'card-256'      = @{ VICTORY_CARD_BUFFERS_MIN_KB = '256' }
-    # The address-space walk behind the memory map line (diagnostics builds only: use -Build diag; it costs
-    # time itself, so compare it with base on -Build diag as well)
+    # The title's commit books, a line each minute (any build; docs/memory-commit.md), and in diagnostics
+    # builds also the address-space walk behind the memory map line. Both cost time themselves: read memory
+    # with it, never frame times
     'memory-map'    = @{ VICTORY_MEMORY_MAP = '1' }
     # Upstream PR candidates (docs/pr-candidates.md), off by default until measured:
     # #404, the list of steps done on the card recorded on a thread of its own

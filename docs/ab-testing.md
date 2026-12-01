@@ -87,7 +87,7 @@ and measuring starts at its first frame line plus `--warmup`.
 | `prep-split` | `VICTORY_PREP_SPLIT=1` | docs/split-preparing-thread.md |
 | `placed-reads` | `VICTORY_PLACED_READS=1` | docs/placed-reads.md. Look for noise on skin and water too |
 | `card-unset` / `card-64` / `card-256` | `VICTORY_CARD_BUFFERS_MIN_KB=0` / `64` / `256` | docs/card-buffers.md. 64 is what base has |
-| `memory-map` | `VICTORY_MEMORY_MAP=1` | the memory map line; diagnostics build only (`-Build diag`) |
+| `memory-map` | `VICTORY_MEMORY_MAP=1` | the title's commit books each minute (any build, see docs/memory-commit.md); the memory map line too in a diagnostics build |
 | `card-rec` | `VICTORY_CARD_REC=1` | upstream PR #404, the card's steps recorded on a thread of their own |
 | `blind-once` | `VICTORY_TEXTURE_BLIND_ONCE=1` | upstream PR #287. A texture may be one frame stale: look for it |
 
@@ -146,7 +146,7 @@ doesn't have to measure it again.
   the middle of a save.
 - Changing switches can make the first start of a variant translate shaders. The preparing step before the first
   run handles that. If a run still stutters at the start, raise `-Warmup`.
-- `memory-map` does something only in a diagnostics build, and diagnostics builds are slower. Compare it only
-  with `base` on `-Build diag`.
+- `memory-map` is for reading memory, not frame times: its books and walks cost time themselves. Run it on its
+  own and read the "commit books" lines (docs/memory-commit.md).
 - For switch pairs that can change while the game runs, a diagnostics build also has `VICTORY_AB` (crates/victory-gpu/src/ab.rs): it
   flips switches every few seconds within one run, which removes the run-to-run scene differences.
