@@ -5455,6 +5455,11 @@ impl Host {
         // (Not under CARD_WORK's lock, which the thread that sends holds while
         // it records: the work is made once, before any copy is the card's.)
         if !self.card_ready() {
+            if crate::shadow::unwatched_diff_enabled() {
+                for (shadow, ranges) in &dirty {
+                    shadow.note_unwatched_upload(ranges, false);
+                }
+            }
             return None;
         }
         // A copy whose shader writes are declared for the first time gets
@@ -5662,6 +5667,11 @@ impl Host {
             };
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+            }
+            if crate::shadow::unwatched_diff_enabled() {
+                for (shadow, ranges) in &dirty {
+                    shadow.note_unwatched_upload(ranges, own.is_some());
+                }
             }
             used.push((false, sync));
         }
@@ -11199,6 +11209,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        crate::shadow::unwatched_diff_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
