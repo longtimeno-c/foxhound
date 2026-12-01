@@ -3952,11 +3952,38 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
+        if self.keeps_writes() {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            return;
+        }
+        self.written.store(true, Ordering::Relaxed);
+        let len = len.min(self.left(address));
+        list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether what shaders are declared to write here stays on the card and
+    /// never reaches title memory ([`Shadow::gpu_writes`]: `VICTORY_WC_NO_BACK`,
+    /// `VICTORY_WC_BAR`).
+    pub(crate) fn keeps_writes(&self) -> bool {
+        (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+            && self.write_combined()
+    }
+
+    /// Whether the copy is card memory the CPU maps, with no CPU's side to
+    /// compare what shaders wrote with (`VICTORY_WC_BAR`).
+    pub(crate) fn mapped_only(&self) -> bool {
+        self.mapped && !self.window
+    }
+
+    /// [`Shadow::gpu_writes`], also where shaders' writes would stay on the
+    /// card ([`Shadow::keeps_writes`]): the range is compared and what changed
+    /// put into title memory when the submission lands. For a copy whose
+    /// bytes title memory must get although the card writes them
+    /// (`crate::host` card steps, `VICTORY_PLACED_READS`). Not for a copy
+    /// with no CPU's side ([`Shadow::mapped_only`]) or one in place.
+    pub(crate) fn gpu_writes_back(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_some() || self.mapped_only() {
             return;
         }
         self.written.store(true, Ordering::Relaxed);

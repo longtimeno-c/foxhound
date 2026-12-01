@@ -62,6 +62,13 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether the list copies out of its own upload memory, which takes the
+    /// source's bytes from title memory at submission (not out of the
+    /// source's host copy at its place).
+    pub(super) fn source_on_cpu(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
