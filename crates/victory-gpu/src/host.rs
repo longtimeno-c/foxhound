@@ -1516,6 +1516,116 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// Whether the preludes of a published submission's lists ([`split_send`])
+/// are recorded by the thread that sends it (`VICTORY_PREP_SPLIT=1`; off by
+/// default: by the submitting thread, as before). Without
+/// `VICTORY_SUBMIT_SPLIT` nothing is published and the switch does nothing.
+///
+/// Why: the submitting thread is the frame's limit in heavy scenes (32 to 37
+/// ms a frame at 6,000 to 10,000 draws), and a quarter of its samples were
+/// in the driver and the runtime (2026-11-28, before the sending had a
+/// thread of its own). Sending is the sender's now; what is left of the
+/// driver on this thread is the recording of lists: a prelude
+/// per list that moves a texture's state, copies a twin or uploads a texture
+/// (an allocator's reset, a list's reset, barriers, copies, a close). The
+/// frame line says how many and how long ("the lists' preludes per frame").
+///
+/// What moves: only the recording. What a prelude does is worked out where
+/// it was, in the lists' order: the textures' real states moved on to those
+/// the list leaves them in, the twins' sides, the uploads claimed. So
+/// whatever the next submission's preparing asks of those finds what it
+/// found before. The sender records them first, before anything of the
+/// submission goes to the queue. The list objects are known when they are
+/// taken: they stand in the submission's lists from the start, as before.
+///
+/// Why a prelude may wait: nothing but the sender touches it until its
+/// submission has landed (the list gives it back at its reset, after the
+/// card ran it, which is after it was sent); a list named twice in one
+/// submission is recorded twice, in order, as before. Every texture its
+/// barriers and copies name is held: those of its uploads, twins and
+/// depth planes by the recording, those whose states it moves by the list
+/// (`HostList::states`, until its reset).
+fn prep_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PREP_SPLIT"))
+}
+
+/// Since the last frame line: preludes recorded by the submitting thread and
+/// nanoseconds; preludes recorded by the thread that sends ([`prep_split`])
+/// and nanoseconds.
+static PRELUDES_RECORDED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A prelude worked out by the submitting thread and left for the thread that
+/// sends to record ([`prep_split`]): its list, and what goes into it.
+struct PreludeRecording {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the barriers borrow textures that
+// the recording or the list holds (see [`prep_split`]); a recording is made
+// by the submitting thread and then touched by the sender alone.
+unsafe impl Send for PreludeRecording {}
+
+impl PreludeRecording {
+    /// On the sender, before its submission goes to the queue.
+    fn record(self) {
+        let recording = std::time::Instant::now();
+        let PreludeRecording { allocator, list, aliasing, to_copy, syncs, uploads, barriers } = self;
+        // SAFETY: as in `HostList::prelude`: not executing (its submission
+        // has not been sent), the textures are held.
+        let recorded = unsafe { record_prelude(&allocator, &list, &aliasing, &to_copy, &syncs, &uploads, &barriers) };
+        if let Err(e) = recorded {
+            fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        PRELUDES_RECORDED[2].fetch_add(1, Ordering::Relaxed);
+        PRELUDES_RECORDED[3].fetch_add(recording.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Records a prelude ([`HostList::prelude`]) into `list` and closes it.
+///
+/// # Safety
+/// `list` and `allocator` are not executing; every resource the barriers,
+/// twins and uploads name is alive.
+unsafe fn record_prelude(
+    allocator: &ID3D12CommandAllocator,
+    list: &ID3D12GraphicsCommandList,
+    aliasing: &[D3D12_RESOURCE_BARRIER],
+    to_copy: &[D3D12_RESOURCE_BARRIER],
+    syncs: &[(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)],
+    uploads: &[(crate::texture::PreludeUpload, bool)],
+    barriers: &[D3D12_RESOURCE_BARRIER],
+) -> windows::core::Result<()> {
+    // SAFETY: the caller's.
+    unsafe {
+        allocator.Reset().and_then(|()| {
+            list.Reset(allocator, None)?;
+            if !aliasing.is_empty() {
+                list.ResourceBarrier(aliasing);
+            }
+            if !to_copy.is_empty() {
+                list.ResourceBarrier(to_copy);
+            }
+            for (depth, twin, colour) in syncs {
+                record_twin_copy(list, &depth.texture, twin, *colour);
+            }
+            for (upload, _) in uploads {
+                upload.record(list);
+            }
+            if !barriers.is_empty() {
+                list.ResourceBarrier(barriers);
+            }
+            list.Close()
+        })
+    }
+}
+
 /// Preludes no list holds. Each host list kept its own from its first
 /// submission that needed one until the list went: 1,140 alive in a
 /// 25-minute run (leak3), beside 1,526 lists, each pair of an allocator and
@@ -3452,6 +3562,8 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// Its lists' preludes, to record ([`prep_split`]).
+    preludes: Vec<PreludeRecording>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -6526,6 +6638,15 @@ impl Host {
     fn send_published(&self, mut h: Handoff) {
         let began = std::time::Instant::now();
         let split = Split::begin_sending();
+        // The lists' preludes the submitting thread worked out
+        // ([`prep_split`]), before anything of this goes to the queue.
+        if !h.preludes.is_empty() {
+            let _recording = crate::timeline::span("sending: the lists' preludes recorded");
+            for prelude in h.preludes.drain(..) {
+                prelude.record();
+            }
+            split.part(6);
+        }
         let mut stage = crate::timeline::span("sending: copies in the card's memory");
         // The compare's results start from the beginning only when no plan
         // is out: until every flight ahead of this one has landed (those
@@ -7048,12 +7169,15 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        // Published, with [`prep_split`]: the preludes are recorded by the
+        // thread that sends.
+        let mut preludes = (publish && prep_split()).then(Vec::new);
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, preludes.as_mut()) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7139,6 +7263,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                preludes: preludes.unwrap_or_default(),
             };
             let sent = Sent {
                 number: this_submission,
@@ -8282,8 +8407,14 @@ impl HostList {
     /// textures whose upload is decided at submission (`uploads`,
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
-    /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    /// 5d6bd84). With `later`, what it records is put there for the thread
+    /// that sends the submission ([`prep_split`]), and the list comes back
+    /// not recorded yet.
+    fn prelude(
+        &self,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        later: Option<&mut Vec<PreludeRecording>>,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8393,32 +8524,30 @@ impl HostList {
         let Some((allocator, list)) = held.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // With `later` ([`prep_split`]) all of it is worked out here, the
+        // textures' states moved on among the rest; only the recording waits
+        // for the thread that sends.
+        if let Some(later) = later {
+            later.push(PreludeRecording {
+                allocator: allocator.clone(),
+                list: list.clone(),
+                aliasing,
+                to_copy,
+                syncs,
+                uploads: uploads.to_vec(),
+                barriers,
+            });
+            return list.cast().ok();
+        }
+        let recording = std::time::Instant::now();
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
-        };
+        let recorded = unsafe { record_prelude(allocator, list, &aliasing, &to_copy, &syncs, uploads, &barriers) };
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
+        PRELUDES_RECORDED[0].fetch_add(1, Ordering::Relaxed);
+        PRELUDES_RECORDED[1].fetch_add(recording.elapsed().as_nanos() as u64, Ordering::Relaxed);
         list.cast().ok()
     }
 
@@ -9278,9 +9407,10 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 static GAPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// [`SPLIT`]'s parts of a published submission done by the thread that sends
-/// it ([`Host::send_published`]), apart from the submitting thread's: what
-/// goes up to copies in the card's memory recorded (4), the wait for the
-/// heaps' records with the slots after it (15), the lists sent (5).
+/// it ([`Host::send_published`]), apart from the submitting thread's: the
+/// lists' preludes recorded (6, [`prep_split`]), what goes up to copies in
+/// the card's memory recorded (4), the wait for the heaps' records with the
+/// slots after it (15), the lists sent (5).
 static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
@@ -9418,12 +9548,25 @@ fn submit_split_line(frames: f64) {
     let sent: Vec<f64> = SEND_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     if sent.iter().any(|&ms| ms > 0.0) {
         tracing::info!(
-            "the sending thread's part of the preparing per frame (VICTORY_SUBMIT_SPLIT): {:.1} ms recording what goes up to copies in \
-             the card's memory, {:.1} ms until the heaps' records were made (and the slots after them), {:.1} ms putting the lists on \
-             the queue",
+            "the sending thread's part of the preparing per frame (VICTORY_SUBMIT_SPLIT): {:.1} ms recording the lists' preludes \
+             (VICTORY_PREP_SPLIT), {:.1} ms recording what goes up to copies in the card's memory, {:.1} ms until the heaps' records \
+             were made (and the slots after them), {:.1} ms putting the lists on the queue",
+            sent[6],
             sent[4],
             sent[15],
             sent[5],
+        );
+    }
+    let p: [f64; 4] = std::array::from_fn(|i| PRELUDES_RECORDED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if p[0] + p[2] > 0.0 {
+        tracing::info!(
+            "the lists' preludes per frame: {:.0} recorded by the submitting thread in {:.1} ms, {:.0} by the thread that sends in \
+             {:.1} ms (VICTORY_PREP_SPLIT is {})",
+            p[0],
+            p[1] / 1e6,
+            p[2],
+            p[3] / 1e6,
+            if prep_split() { "on" } else { "off" },
         );
     }
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
