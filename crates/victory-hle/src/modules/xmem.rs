@@ -195,6 +195,9 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() && commit_books() {
+        books_allocated(at as usize, size, kind, asked, flags, constrained && !placeholder);
+    }
     at
 }
 
@@ -356,6 +359,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    if commit_books() {
+        DEFAULT_HEAP.fetch_add(layout.size() as u64, Ordering::Relaxed);
+    }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -376,11 +382,19 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            if commit_books() {
+                books_released(address as usize);
+            }
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if commit_books() {
+            // (Blocks made before the books were kept are none: the switch
+            // is read before the title runs.)
+            let _ = DEFAULT_HEAP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(size as u64)));
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -730,6 +744,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
+    if commit_books() {
+        let mut sections = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sections.retain(|s| s.strong_count() > 0);
+        sections.push(Arc::downgrade(&section));
+    }
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
@@ -2756,6 +2775,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    if kind & MEM_RELEASE != 0 && commit_books() {
+        books_released(address as usize);
+    }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
 }
@@ -2776,6 +2798,298 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     materialize_for(address as usize, size, Touch::TitleCall);
     // SAFETY: the title's own arguments.
     unsafe { VirtualProtect(address, size, protect, old) }
+}
+
+// Books of what the title's memory calls commit. The process commits about
+// 27 GB while 14 to 21 GB of the PC's memory is in use; commit is what the
+// page file must cover. The memory map of the GPU side (diagnostics builds)
+// says what lies where by kind; these books say, for the memory the title
+// asks of this module, how much of what is committed was ever touched, and
+// how much the title gave back without the host's commit going with it:
+// what reserving and committing on first touch, or pooling, would save.
+
+/// Whether the books are kept and said each minute (`VICTORY_MEMORY_MAP=1`;
+/// off by default: no books, no thread, nothing asked of Windows). Any
+/// build, release too. Read before the title runs (its first memory call).
+/// A line costs a walk of the title's own allocations (not its page views)
+/// and a question per 64 KiB of what is committed in them, on a thread of
+/// its own: well under a second for the title's 5 GB of heaps.
+fn commit_books() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("VICTORY_MEMORY_MAP").is_ok_and(|v| v.trim() == "1");
+        if on {
+            let said = std::thread::Builder::new().name("victory-commit-books".into()).spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    tracing::info!("{}", books_line(&census()));
+                }
+            });
+            tracing::info!(line = said.is_ok(), "the title's memory calls keep books of what they commit (VICTORY_MEMORY_MAP=1)");
+        }
+        on
+    });
+    *ON
+}
+
+/// What [`XMemVirtualAlloc`] reserved for the title (not placeholders, whose
+/// pages are views of physical pages): by allocation base, its bytes and
+/// class ([`heap_class`]).
+static REGIONS: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+
+/// Bytes the title asked [`XMemVirtualAlloc`] to commit, and in how many
+/// calls, since the start.
+static COMMIT_ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The physical-page sections made since the books were opened.
+static SECTIONS: Mutex<Vec<std::sync::Weak<Section>>> = Mutex::new(Vec::new());
+
+/// Bytes of the host heap [`XMemAllocDefault`] holds now.
+static DEFAULT_HEAP: AtomicU64 = AtomicU64::new(0);
+
+/// The classes the title's heaps are said by.
+const HEAP_CLASSES: [&str; 4] = ["32-bit", "write-combined", "uncached", "cached"];
+
+/// The class of memory asked for with protection `asked` and XMem `flags`.
+fn heap_class(asked: u32, flags: u64) -> usize {
+    if flags & ADDRESS_32BIT != 0 {
+        0
+    } else if asked & 0x400 != 0 {
+        1
+    } else if asked & 0x200 != 0 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Notes what a call of [`XMemVirtualAlloc`] got: a reservation of our
+/// choosing is a region in the books (`region`), a commit counts as asked.
+fn books_allocated(at: usize, size: usize, kind: u32, asked: u32, flags: u64, region: bool) {
+    if region {
+        REGIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (size, heap_class(asked, flags)));
+    }
+    if kind & MEM_COMMIT != 0 {
+        COMMIT_ASKED[0].fetch_add(size as u64, Ordering::Relaxed);
+        COMMIT_ASKED[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The region at `at` is gone (released whole).
+fn books_released(at: usize) {
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+}
+
+/// Of the title's heaps of one class: allocations, bytes reserved,
+/// committed, and committed and in the process's memory now.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct HeapUse {
+    allocations: u64,
+    reserved: u64,
+    committed: u64,
+    present: u64,
+}
+
+/// Of the physical-page sections alive: how many, their bytes, the bytes
+/// committed, of those the bytes in pages the title freed (the section
+/// lives on for its other pages, and its commit with it), and the bytes of
+/// pages the title holds that were never committed (what committing on
+/// first touch saves already).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct PoolUse {
+    sections: u64,
+    bytes: u64,
+    committed: u64,
+    freed_committed: u64,
+    held_uncommitted: u64,
+}
+
+#[derive(Default, Debug)]
+struct Census {
+    heaps: [HeapUse; 4],
+    asked: [u64; 2],
+    pool: PoolUse,
+    default_heap: u64,
+    /// The process's private bytes; the PC's commit and its limit.
+    private: u64,
+    commit: [u64; 2],
+}
+
+/// Pages of a section by its bits (a bit per page, `pages` of them):
+/// committed, committed and no longer the title's, the title's and not
+/// committed.
+fn pool_bits(committed: &[u64], live: &[u64], pages: usize) -> [u64; 3] {
+    let mut out = [0u64; 3];
+    for (k, (&c, &l)) in committed.iter().zip(live).enumerate() {
+        let mask = match pages.saturating_sub(k * 64) {
+            n if n >= 64 => u64::MAX,
+            n => (1u64 << n) - 1,
+        };
+        let (c, l) = (c & mask, l & mask);
+        out[0] += u64::from(c.count_ones());
+        out[1] += u64::from((c & !l).count_ones());
+        out[2] += u64::from((l & !c).count_ones());
+    }
+    out
+}
+
+/// The sections alive and what of them is committed and the title's.
+fn pool_census() -> PoolUse {
+    let sections: Vec<Arc<Section>> = {
+        let mut weak = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        weak.retain(|s| s.strong_count() > 0);
+        weak.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let mut live: HashMap<usize, Vec<u64>> =
+        sections.iter().map(|s| (Arc::as_ptr(s) as usize, vec![0u64; s.pages.div_ceil(64)])).collect();
+    {
+        let table = page_table();
+        for slice in table.pages.values() {
+            if let Some(bits) = live.get_mut(&(Arc::as_ptr(&slice.section) as usize)) {
+                bits[slice.index / 64] |= 1 << (slice.index % 64);
+            }
+        }
+    }
+    let mut out = PoolUse::default();
+    for s in &sections {
+        let committed: Vec<u64> = if on_wine() {
+            vec![u64::MAX; s.pages.div_ceil(64)]
+        } else {
+            s.committed.iter().map(|w| w.load(Ordering::Acquire)).collect()
+        };
+        let [c, freed, held] = pool_bits(&committed, &live[&(Arc::as_ptr(s) as usize)], s.pages);
+        out.sections += 1;
+        out.bytes += (s.pages * PAGE) as u64;
+        out.committed += c * PAGE as u64;
+        out.freed_committed += freed * PAGE as u64;
+        out.held_uncommitted += held * PAGE as u64;
+    }
+    out
+}
+
+/// Asks which of the pages in `asked` (address, answer) are in the
+/// process's memory; adds the bytes each stands for to `present`.
+fn ask_present(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<u64>, present: &mut u64) {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    // SAFETY: our own process; `asked` holds that many entries of two
+    // words each, as the call fills them in.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), size_of_val(asked.as_slice()) as u32)
+    } != 0;
+    if ok {
+        // Bit 0 of the answer: the page is in the process's memory.
+        *present += asked.iter().zip(stands.iter()).filter(|(a, _)| a[1] & 1 != 0).map(|(_, &b)| b).sum::<u64>();
+    }
+    asked.clear();
+    stands.clear();
+}
+
+/// What of the allocation at `base` is reserved, committed (private), and
+/// committed and in memory (one page in sixteen asked about).
+fn heap_use(base: usize) -> HeapUse {
+    use windows_sys::Win32::System::Memory::{MEM_PRIVATE, VirtualQuery};
+    /// One page asked about stands for this much.
+    const STEP: usize = 64 << 10;
+    let mut out = HeapUse { allocations: 1, ..HeapUse::default() };
+    let (mut asked, mut stands) = (Vec::with_capacity(1024), Vec::with_capacity(1024));
+    let mut at = base;
+    loop {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const c_void, &mut m, size_of_val(&m)) } == 0 || m.AllocationBase as usize != base {
+            break;
+        }
+        out.reserved += m.RegionSize as u64;
+        if m.State == MEM_COMMIT && m.Type == MEM_PRIVATE {
+            out.committed += m.RegionSize as u64;
+            let mut offset = 0;
+            while offset < m.RegionSize {
+                asked.push([at + offset, 0]);
+                stands.push(STEP.min(m.RegionSize - offset) as u64);
+                if asked.len() == 1024 {
+                    ask_present(&mut asked, &mut stands, &mut out.present);
+                }
+                offset += STEP;
+            }
+        }
+        let next = at.saturating_add(m.RegionSize);
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    if !asked.is_empty() {
+        ask_present(&mut asked, &mut stands, &mut out.present);
+    }
+    out
+}
+
+fn census() -> Census {
+    let regions: Vec<(usize, usize)> =
+        REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&at, &(_, class))| (at, class)).collect();
+    let mut out = Census::default();
+    for (at, class) in regions {
+        let u = heap_use(at);
+        let h = &mut out.heaps[class];
+        h.allocations += u.allocations;
+        h.reserved += u.reserved;
+        h.committed += u.committed;
+        h.present += u.present;
+    }
+    out.asked = [COMMIT_ASKED[0].load(Ordering::Relaxed), COMMIT_ASKED[1].load(Ordering::Relaxed)];
+    out.pool = pool_census();
+    out.default_heap = DEFAULT_HEAP.load(Ordering::Relaxed);
+    let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    out.private = counters.PagefileUsage as u64;
+    let mut info = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+    // SAFETY: a sized structure.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0 {
+        out.commit = [(info.CommitTotal * info.PageSize) as u64, (info.CommitLimit * info.PageSize) as u64];
+    }
+    out
+}
+
+/// The books' line.
+fn books_line(c: &Census) -> String {
+    let mb = |b: u64| b >> 20;
+    let all = c.heaps.iter().fold(HeapUse::default(), |a, h| HeapUse {
+        allocations: a.allocations + h.allocations,
+        reserved: a.reserved + h.reserved,
+        committed: a.committed + h.committed,
+        present: a.present + h.present,
+    });
+    let classes: Vec<String> = HEAP_CLASSES
+        .iter()
+        .zip(&c.heaps)
+        .filter(|(_, h)| h.allocations > 0)
+        .map(|(name, h)| format!("{name} {} in {} MB committed, {} MB in memory", h.allocations, mb(h.committed), mb(h.present)))
+        .collect();
+    format!(
+        "commit books (VICTORY_MEMORY_MAP=1): process private {} MB, the PC's commit {} MB of {} MB; \
+         the title's XMemVirtualAlloc memory: {} allocations reserving {} MB, {} MB committed, {} MB of it in memory \
+         ({} MB committed and not in memory: never touched, or paged out) [{}]; asked to commit since the start: {} MB in {} calls; \
+         physical pages: {} sections of {} MB, {} MB committed, of it {} MB in pages the title freed whose section lives on, \
+         and {} MB of pages the title holds not committed yet; XMemAllocDefault's host heap: {} MB",
+        mb(c.private),
+        mb(c.commit[0]),
+        mb(c.commit[1]),
+        all.allocations,
+        mb(all.reserved),
+        mb(all.committed),
+        mb(all.present),
+        mb(all.committed.saturating_sub(all.present)),
+        classes.join("; "),
+        mb(c.asked[0]),
+        c.asked[1],
+        c.pool.sections,
+        mb(c.pool.bytes),
+        mb(c.pool.committed),
+        mb(c.pool.freed_committed),
+        mb(c.pool.held_uncommitted),
+        mb(c.default_heap),
+    )
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2820,6 +3134,91 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// A section's bits: committed, committed and freed, held and not
+    /// committed; bits past the section's last page are not counted.
+    #[test]
+    fn pool_bits_count_freed_commit() {
+        assert_eq!(pool_bits(&[0b1011], &[0b0110], 4), [3, 2, 1]);
+        assert_eq!(pool_bits(&[u64::MAX, u64::MAX], &[u64::MAX, 0], 70), [70, 6, 0]);
+        assert_eq!(pool_bits(&[0, 0], &[u64::MAX, u64::MAX], 65), [0, 0, 65]);
+        assert_eq!(pool_bits(&[], &[], 0), [0, 0, 0]);
+    }
+
+    #[test]
+    fn heap_classes_follow_the_ask() {
+        assert_eq!(heap_class(PAGE_READWRITE, ADDRESS_32BIT | GRAPHICS), 0);
+        assert_eq!(heap_class(PAGE_READWRITE | 0x400, GRAPHICS), 1);
+        assert_eq!(heap_class(PAGE_READWRITE | 0x200, 0), 2);
+        assert_eq!(heap_class(PAGE_READWRITE | 0x2000, GRAPHICS), 3);
+    }
+
+    /// An allocation's reserved, committed and touched bytes, as the books
+    /// walk them.
+    #[test]
+    fn heap_use_tells_touched_from_committed() {
+        // SAFETY: our own reservation, half of it committed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: as above.
+        assert!(!unsafe { VirtualAlloc(base as *const c_void, 4 * PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // Two of the four committed pages touched where they start.
+        // SAFETY: committed bytes.
+        unsafe {
+            (base as *mut u8).write_volatile(1);
+            ((base + 2 * PAGE) as *mut u8).write_volatile(1);
+        }
+        let u = heap_use(base);
+        assert_eq!((u.allocations, u.reserved, u.committed), (1, 8 * PAGE as u64, 4 * PAGE as u64));
+        assert_eq!(u.present, 2 * PAGE as u64, "{u:?}");
+        // SAFETY: our own reservation.
+        assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+        assert_eq!(heap_use(base).committed, 0);
+    }
+
+    /// The books of the physical pages: what was committed by a write, what
+    /// the title freed of it, what it holds uncommitted.
+    #[test]
+    fn pool_census_finds_freed_commit() {
+        if on_wine() {
+            return;
+        }
+        let (mut n, mut pages) = (4usize, [0usize; 4]);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let section = page_table().pages[&pages[0]].section.clone();
+        SECTIONS.lock().unwrap().push(Arc::downgrade(&section));
+        // Pages 0 and 1 written (committed), then page 1 freed.
+        assert!(write_physical(&pages, 0, &vec![7u8; 2 * PAGE]));
+        assert_eq!(XMemFreePhysicalPages(1, &pages[1]), 1);
+        let pool = pool_census();
+        assert_eq!(pool.sections, 1);
+        assert_eq!(pool.bytes, 4 * PAGE as u64);
+        assert_eq!(pool.committed, 2 * PAGE as u64);
+        assert_eq!(pool.freed_committed, PAGE as u64);
+        assert_eq!(pool.held_uncommitted, 2 * PAGE as u64);
+        drop(section);
+        let rest = [pages[0], pages[2], pages[3]];
+        assert_eq!(XMemFreePhysicalPages(3, rest.as_ptr()), 1);
+        assert_eq!(pool_census().sections, 0, "a section the title freed whole is gone");
+        assert!(books_line(&census()).contains("physical pages: 0 sections"));
+    }
+
+    #[test]
+    fn books_line_sums_the_classes() {
+        let c = Census {
+            heaps: [
+                HeapUse::default(),
+                HeapUse { allocations: 1, reserved: 64 << 20, committed: 64 << 20, present: 16 << 20 },
+                HeapUse::default(),
+                HeapUse { allocations: 2, reserved: 1 << 30, committed: 512 << 20, present: 500 << 20 },
+            ],
+            ..Census::default()
+        };
+        let line = books_line(&c);
+        assert!(line.contains("3 allocations reserving 1088 MB, 576 MB committed, 516 MB of it in memory (60 MB committed and not in memory"), "{line}");
+        assert!(line.contains("[write-combined 1 in 64 MB committed, 16 MB in memory; cached 2 in 512 MB committed"), "{line}");
+        assert!(!line.contains("32-bit"), "{line}");
     }
 
     #[test]
