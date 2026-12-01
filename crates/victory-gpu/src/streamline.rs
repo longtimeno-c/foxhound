@@ -431,6 +431,8 @@ pub(crate) fn title_presents(frame: u64) {
 // reported shown; and in all.
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+/// Upscalings recorded with the card over its memory budget (among [`EVALUATED`]).
+static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 static FORWARDED: AtomicU64 = AtomicU64::new(0);
 static FG_ON: AtomicU64 = AtomicU64::new(0);
 static FG_OFF: AtomicU64 = AtomicU64::new(0);
@@ -939,7 +941,7 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
     let mut token = std::ptr::null_mut();
     // SAFETY: an out pointer and an index.
     let code = unsafe { (sl.get_new_frame_token)(&mut token, &index) };
-    (code == 0 && !token.is_null()).then_some(token)
+    (abi::ok(code) && !token.is_null()).then_some(token)
 }
 
 /// The upscaling `up` asked for on the title's thread: DLSS records it at
@@ -1230,7 +1232,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         let mut settings = abi::DlssOptimalSettings::default();
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
-        let size = (code == 0 && settings.optimal_render_width > 0)
+        let size = (abi::ok(code) && settings.optimal_render_width > 0)
             .then_some([settings.optimal_render_width, settings.optimal_render_height]);
         calls.optimal.push((output, mode, size));
         size
@@ -1257,7 +1259,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
-    if code != 0 {
+    if !abi::ok(code) {
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
     let changed = calls.last != Some((mode, camera.render, output));
@@ -1266,7 +1268,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-    if code != 0 {
+    if !abi::ok(code) {
         return Err(format!("slSetConstants: {} ({code})", abi::result_name(code)));
     }
     // (DLSS adds detail from frame to frame only out of a jittered scene.)
@@ -1295,7 +1297,15 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
-    if code != 0 {
+    // Streamline records the evaluation first and only then reports the card
+    // over its budget (sl.common's slEvaluateFeatureInternal): the work is in
+    // the list. Taken as a failure, one moment over budget left DLSS's output
+    // unmarked and frame generation without frames for the rest of the run
+    // (2026-12-01 18:42 log: 598 upscalings, then none for 6 minutes).
+    if code == abi::WARN_OUT_OF_VRAM {
+        OVER_BUDGET.fetch_add(1, Relaxed);
+        once!(warn, "DLSS: recorded with the card over its memory budget (Streamline's warning; the upscaling runs)");
+    } else if code != 0 {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
     if let Some(began) = began {
@@ -1610,7 +1620,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-        if code != 0 {
+        if !abi::ok(code) {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
         let mut resources = vec![
@@ -1640,7 +1650,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // SAFETY: tags of live textures in the states they are in at the
         // present (the line of submissions sends the present after them).
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-        if code != 0 {
+        if !abi::ok(code) {
             once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
         }
         once!(
@@ -1660,7 +1670,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             mvec_scale = ?constants.mvec_scale,
             "DLSS Frame Generation: first frame with depth and motion vectors tagged"
         );
-        code == 0
+        abi::ok(code)
     } else {
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
@@ -1682,7 +1692,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             if let Some(get_state) = functions.dlssg_get_state {
                 let mut state = abi::DlssgState::default();
                 // SAFETY: a structure to fill, no options.
-                if unsafe { get_state(&viewport, &mut state, std::ptr::null()) } == 0 {
+                if abi::ok(unsafe { get_state(&viewport, &mut state, std::ptr::null()) }) {
                     most = state.num_frames_to_generate_max.max(1);
                 }
             }
@@ -1703,7 +1713,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
         tracing::info!(frame, on, raise, code, result = abi::result_name(code), "DLSS Frame Generation switched");
-        if code == 0 {
+        if abi::ok(code) {
             calls.framegen_on = on;
         }
     }
@@ -1799,7 +1809,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         // SAFETY: a structure to fill, no options (no estimate asked).
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);
-        if code == 0 {
+        if abi::ok(code) {
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             // More generated frames possible than were asked for when it was
@@ -2101,12 +2111,13 @@ pub(crate) fn line(frames: f64) {
     if plan.dlss || forwarded > 0 {
         tracing::info!(
             "DLSS per frame: {:.2} upscalings by DLSS ({:.2} of them with the scene jittered), {:.2} failed, {:.2} left to the \
-             title's FidelityFX ({} by DLSS so far)",
+             title's FidelityFX ({} by DLSS so far); {:.2} recorded with the card over its memory budget",
             done as f64 / frames,
             JITTERED.swap(0, Relaxed) as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
-            EVALUATED_ALL.load(Relaxed)
+            EVALUATED_ALL.load(Relaxed),
+            OVER_BUDGET.swap(0, Relaxed) as f64 / frames
         );
     }
     if plan.framegen {
