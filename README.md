@@ -482,6 +482,12 @@ pipeline the title makes (`VICTORY_PIPELINE_BOOK=1`), so a scene stutters at mos
 
 The NVIDIA driver keeps its compiled pipelines **per program path**: a build run from another folder starts cold.
 
+### Benchmark logs
+
+Set `VICTORY_BENCHMARK=1` and include `victory_gpu::benchmark=info` in `VICTORY_LOG` when reproducing a performance issue. The trace records presentation intervals, draw counts, CPU submission timings, DXGI local and shared memory, Windows commit headroom, and the first missing host-pipeline requests.
+
+Run `scripts\report-benchmark.ps1 -Log <log> -FirstFrame <first> -LastFrame <last>` to summarize samples from the same scene. The bounds select samples by their ending frame. Use the same visual landmarks in each run and keep loading screens out of the selected range. [8 GiB measurements and roadmap](TODO.md)
+
 ## Switches worth knowing
 
 Every `VICTORY_...` switch is described in a comment where the code reads it. The launcher's full set is in

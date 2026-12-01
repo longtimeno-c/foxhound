@@ -42,6 +42,8 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// Which missing-pipeline states have already been reported for this pipeline.
+    reported_misses: AtomicU8,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -157,6 +159,7 @@ impl Pending {
             completion: Completion::default(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            reported_misses: AtomicU8::new(0),
         }
     }
 
@@ -191,19 +194,21 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
-        Some(None) => {
-            let failed: Vec<String> = p
-                .shaders
-                .iter()
-                .filter(|s| matches!(s.translated.get(), Some(None)))
-                .map(|s| format!("{} {}", s.stage, s.hash))
-                .collect();
-            Some(if failed.is_empty() {
-                format!("refused by the driver: {}", hashes(p))
-            } else {
-                format!("does not translate: {}", failed.join(" + "))
-            })
-        }
+        Some(None) => Some(failure_reason(p)),
+    }
+}
+
+fn failure_reason(p: &Pending) -> String {
+    let failed: Vec<String> = p
+        .shaders
+        .iter()
+        .filter(|s| matches!(s.translated.get(), Some(None)))
+        .map(|s| format!("{} {}", s.stage, s.hash))
+        .collect();
+    if failed.is_empty() {
+        format!("refused by the driver: {}", hashes(p))
+    } else {
+        format!("does not translate: {}", failed.join(" + "))
     }
 }
 
@@ -306,7 +311,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get();
+    let host = made.and_then(Option::as_ref);
+    if host.is_none()
+        && crate::asked_for!("VICTORY_BENCHMARK")
+        && tracing::enabled!(target: "victory_gpu::benchmark", tracing::Level::INFO)
+    {
+        let failed = made.is_some();
+        let flag = if failed { 2 } else { 1 };
+        if p.reported_misses.fetch_or(flag, Ordering::Relaxed) & flag == 0 {
+            let reason = if failed { failure_reason(p) } else { "being made".into() };
+            tracing::info!(target: "victory_gpu::benchmark", frame = crate::frame::current(),
+                pipeline = p.key(), %reason, "requested draw or dispatch lacked a host pipeline");
+        }
+    }
+    host
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker

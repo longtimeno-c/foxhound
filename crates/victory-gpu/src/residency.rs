@@ -303,6 +303,12 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
+    if crate::asked_for!("VICTORY_BENCHMARK") {
+        tracing::info!(target: "victory_gpu::benchmark", frame = crate::frame::current(),
+            physical_free_mib = physical >> 20, available_commit_mib = commit >> 20,
+            under_commit_limit_mib = status.ullAvailPageFile >> 20,
+            process_private_commit_mib = crate::host::private_bytes() >> 20, "host memory sample");
+    }
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
     // (Entered in the last 512 MiB, where the growth is not counted, it is not over right above them.)

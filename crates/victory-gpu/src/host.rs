@@ -461,7 +461,26 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let video_memory = host().and_then(|h| h.video_memory());
+    if crate::asked_for!("VICTORY_BENCHMARK")
+        && let Some([local_budget, local_use, shared_budget, shared_use]) = video_memory
+    {
+        let game_textures = crate::resource::KINDS[1].load(Ordering::Relaxed);
+        let host_textures = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
+        tracing::info!(target: "victory_gpu::benchmark",
+            frame = crate::frame::current(),
+            local_budget_mib = local_budget >> 20, local_use_mib = local_use >> 20,
+            shared_budget_mib = shared_budget >> 20, shared_use_mib = shared_use >> 20,
+            game_textures_mib = game_textures >> 20,
+            render_textures_mib = host_textures.saturating_sub(game_textures) >> 20,
+            mapped_tiles_mib = crate::tiles::given_total() >> 20,
+            texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+            buffer_mirrors_mib = crate::shadow::live_span_bytes() >> 20,
+            scratch_mib = ALIVE[4].load(Ordering::Relaxed) >> 20,
+            pool_free_mib = crate::pool::texture_room() >> 20,
+            "video memory sample");
+    }
+    crate::pool::room(video_memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -929,9 +948,8 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The process's private bytes (diagnostics: around the making of lists).
-#[cfg(feature = "diagnostics")]
-fn private_bytes() -> u64 {
+/// The process's private commit, for benchmark samples and list diagnostics.
+pub(crate) fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -11026,6 +11044,13 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
     if intervals.is_empty() {
         return;
     }
+    if crate::asked_for!("VICTORY_BENCHMARK")
+        && tracing::enabled!(target: "victory_gpu::benchmark", tracing::Level::INFO)
+    {
+        let micros = intervals.iter().map(|ms| format!("{:.0}", ms * 1000.0)).collect::<Vec<_>>().join(",");
+        tracing::info!(target: "victory_gpu::benchmark", frame = crate::frame::current(), intervals_us = %micros,
+            "rendered frame intervals");
+    }
     intervals.sort_unstable_by(f32::total_cmp);
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
@@ -11120,6 +11145,14 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
+        if crate::asked_for!("VICTORY_BENCHMARK") {
+            tracing::info!(target: "victory_gpu::benchmark", frame = crate::frame::current(), frames,
+                fps, draws_per_frame = draws, submit_cpu_ms_per_frame = cpu,
+                gpu_wait_ms_per_frame = gpu, copy_ms_per_frame = copy_ms,
+                copy_mb_per_frame = copy_mb, texture_ms_per_frame = texture_ms, texture_mb_per_frame = texture_mb,
+                dropped_per_frame = dropped, indirect_drops_per_frame = indirect, skipped_passes_per_frame = left_out,
+                "submission sample");
+        }
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
