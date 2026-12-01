@@ -513,6 +513,8 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_PASSES_HOT` | launcher: `1` | the helper threads are woken at each submission's start (µs they wait awake; `0`: off). By Dastano (PR #13) |
 | `VICTORY_PRELUDE_POOL` | on (in the code) | the small lists that run before a list's work come from a shared pool while that work runs (`0`: each list keeps its own: about 1,100 alive instead of about 190) |
 | `VICTORY_WIDE_THREADS` | three eighths of the logical processors, 2 to 8 | the threads that copy changed title buffers for a submission (it was a quarter, 2 to 6) |
+| `VICTORY_CARD_BUFFERS_MIN_KB` | `64` (unset in the code: 16 MiB on a 12 GB card) | title buffers this big or bigger get their shaders' copy in the card's memory; 64 is all of them. Not measured with the title yet: docs/card-buffers.md |
+| `VICTORY_CARD_BUFFERS_SMALL_MB` | not set | the most MB of those copies below the size there would be without `VICTORY_CARD_BUFFERS_MIN_KB`, so that they leave the big ones room (unset: they share `VICTORY_CARD_BUFFERS_MB`) |
 | `VICTORY_HELPER_PRIORITY` | `1` | the layer's threads that a frame waits for run above normal priority (`0`: normal) |
 | `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
 | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |

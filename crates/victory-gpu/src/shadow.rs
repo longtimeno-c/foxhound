@@ -241,7 +241,7 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
+        let (base_min, max_bytes) = resolve_card_limits(
             vram_budget,
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
             env_mb("VICTORY_CARD_BUFFERS_MB"),
@@ -250,26 +250,56 @@ fn card_limits() -> (u64, u64) {
         // least size in KiB, so that it can go under 1 MiB: 64 is every title
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
         // in the PC's memory every load, store and atomic a shader does on
-        // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
-            && kib > 0
-        {
-            min_bytes = kib << 10;
-        }
-        if card_all() {
-            min_bytes = 0;
-        }
+        // them crosses the bus. (0 or not a number: not given; given, it wins
+        // over `VICTORY_CARD_BUFFERS_MIN_MB`.) What it adds below `base_min`
+        // is counted apart: `crate::card_small`, docs/card-buffers.md.
+        let min_bytes = crate::card_small::least_with_kb(base_min, min_kb(), card_all());
+        crate::card_small::set_small_below(base_min);
         tracing::info!(
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
+            card_buffers_min_kb_without_min_kb = base_min >> 10,
             card_buffers_max_mb = max_bytes >> 20,
+            card_buffers_small_mb = small_most().map(|b| b >> 20),
             "card buffer limits"
         );
         (min_bytes, max_bytes)
     })
 }
 
-/// Bytes alive of copies' card sides, and of their "before" twins.
+/// `VICTORY_CARD_BUFFERS_MIN_KB`, if set to a number above 0 ([`card_limits`]).
+pub(crate) fn min_kb() -> Option<u64> {
+    static KIB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *KIB.get_or_init(|| {
+        std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&k| k > 0)
+    })
+}
+
+/// The most bytes of small copies (below the least size there would be
+/// without `VICTORY_CARD_BUFFERS_MIN_KB`, `crate::card_small`) on the card:
+/// `VICTORY_CARD_BUFFERS_SMALL_MB`. Unset (the default): no limit of their
+/// own, they share [`card_limits`]' second number with the big ones, as
+/// before.
+///
+/// Copies are made as the title asks for its buffers, small and big mixed,
+/// most in one burst when the world loads: thousands of small ones can take
+/// the room under `VICTORY_CARD_BUFFERS_MB` that a big one, read far more,
+/// would have had (it then stays in the PC's memory; the line "small title
+/// buffers on the card" counts such refusals). With a limit for the small
+/// ones the big ones keep the rest.
+fn small_most() -> Option<u64> {
+    static MOST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_CARD_BUFFERS_SMALL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.saturating_mul(1 << 20))
+    })
+}
+
+/// Bytes alive of copies' card sides, and of their "before" twins (the
+/// buffers of their hashes, counted as the card holds them: whole pages,
+/// [`card_hash_held`]).
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether the texture queue leaves room on the card for the card copies
@@ -328,8 +358,11 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, each with the title memory it copies
+/// (`[start, end)`), so that [`send_copied`] passes over those elsewhere
+/// without taking them (with `VICTORY_CARD_BUFFERS_MIN_KB=64` there are
+/// thousands, and it is asked at every title buffer copy done on the CPU).
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -346,10 +379,15 @@ fn carded(shadow: &Arc<Shadow>) {
         return;
     };
     let _ = card.me.set(Arc::downgrade(shadow));
+    if !shadow.window && crate::card_small::is_small(card.size) {
+        // (Counted down when it goes: `Shadow`'s `drop`.)
+        crate::card_small::made(card.size);
+    }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push(Arc::downgrade(shadow));
+    let start = shadow.start as usize;
+    carded.push((start, start + shadow.len as usize, Arc::downgrade(shadow)));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-        carded.retain(|weak| weak.strong_count() > 0);
+        carded.retain(|(_, _, weak)| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
     }
 }
@@ -372,7 +410,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -385,6 +423,15 @@ pub(crate) fn card_stats() -> [u64; 10] {
 /// has one piece more).
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
+}
+
+/// The card memory the hashes of a copy of `size` bytes take: their buffer
+/// is a committed one (`Host::uav_buffer`), whole pages of 4 KiB as the
+/// system counts it (`crate::card_small::committed`). Counted as
+/// [`card_hash_bytes`] before, a copy of 64 KiB's took 48 bytes in the
+/// counts and 4 KiB on the card.
+fn card_hash_held(size: u64) -> u64 {
+    crate::card_small::committed(card_hash_bytes(size))
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -433,7 +480,21 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    crate::ahead::want_card();
+    // Buffers of 64 KiB are made ahead on the card only if copies that small
+    // can go there. (They were whenever a copy of any size did: with the
+    // least size at 16 MiB, 4,096 of them, 256 MB of a card of 12 GB, were
+    // made and never taken.) Those the CPU maps are made ahead either way,
+    // from here on as before.
+    if least <= crate::ahead::SIZE {
+        crate::ahead::want_card();
+    } else {
+        crate::ahead::start();
+    }
+    // Small copies under their own limit, if one is set (`small_most`).
+    if crate::card_small::is_small(size) && !crate::card_small::small_fits(crate::card_small::held(), size, small_most()) {
+        crate::card_small::limited(size);
+        return None;
+    }
     // Only while the card has room: with this copy on it, a fifth of the
     // budget the system gives us must still be free. Copies are made when
     // the world loads, before the textures fill the card; the texture
@@ -470,6 +531,9 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        // (Not said before: with small copies on the card a big one may be
+        // turned down here for the room they took.)
+        crate::card_small::limited(size);
         return None;
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
@@ -868,7 +932,18 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    // Only the copies of memory the copy wrote are taken out of the list
+    // (all of them were: a strong count changed twice for each of thousands,
+    // at every such copy).
+    let end = dst.saturating_add(len);
+    let near: Vec<Arc<Shadow>> = CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&&(start, stop, _)| overlaps(start, stop, dst, end))
+        .filter_map(|(_, _, weak)| weak.upgrade())
+        .collect();
+    for shadow in near {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -882,9 +957,14 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
     }
 }
 
+/// Whether `[a, b)` and `[c, d)` have a byte in common.
+fn overlaps(a: usize, b: usize, c: usize, d: usize) -> bool {
+    a < b && c < d && a < d && c < b
+}
+
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, weak)| weak.upgrade()).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -1075,6 +1155,30 @@ fn card_piece_runs_of(start: usize, len: usize, ranges: &[(usize, usize)]) -> Ve
 #[cfg(test)]
 mod card_tests {
     use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_piece_runs_of, card_span_of, joined, joined_piece_runs};
+
+    #[test]
+    fn copies_passed_over_by_their_range() {
+        use super::overlaps;
+        // A copy at [0x1000, 0x2000): a CPU copy into [0x1fff, 0x3000) touches it, one into
+        // [0x2000, 0x3000) or ending at 0x1000 does not.
+        assert!(overlaps(0x1000, 0x2000, 0x1fff, 0x3000));
+        assert!(overlaps(0x1000, 0x2000, 0x0, 0x1001));
+        assert!(overlaps(0x1000, 0x2000, 0x1400, 0x1500));
+        assert!(overlaps(0x1000, 0x2000, 0x0, 0x10000));
+        assert!(!overlaps(0x1000, 0x2000, 0x2000, 0x3000));
+        assert!(!overlaps(0x1000, 0x2000, 0x0, 0x1000));
+        assert!(!overlaps(0x1000, 0x2000, 0x1800, 0x1800));
+    }
+
+    #[test]
+    fn hashes_counted_as_the_card_holds_them() {
+        // A copy of 64 KiB has 48 bytes of hashes in a page of 4 KiB; one of 1 GiB has
+        // 16,386 hashes of 16 bytes (256 KiB and a little) in 260 KiB.
+        assert_eq!(super::card_hash_bytes(64 << 10), 48);
+        assert_eq!(super::card_hash_held(64 << 10), 4 << 10);
+        assert_eq!(super::card_hash_held(16 << 20), 8 << 10);
+        assert_eq!(super::card_hash_held(1 << 30), 260 << 10);
+    }
 
     #[test]
     fn card_piece_runs_bitset_matches_joined_piece_runs() {
@@ -3308,8 +3412,10 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().is_some() {
-                CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+            let hashes = if card.before.get_mut().is_some() { card_hash_held(card.size) } else { 0 };
+            CARD_BYTES[1].fetch_sub(hashes, Ordering::Relaxed);
+            if !window && crate::card_small::is_small(card.size) {
+                crate::card_small::gone(card.size, hashes);
             }
         }
     }
@@ -5085,6 +5191,13 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// What kind of copy this is, for the counts of refreshes
+    /// (`crate::card_small`).
+    pub(crate) fn refresh_kind(&self) -> crate::card_small::Kind {
+        let plain = !self.window && !self.mapped && self.place.is_none();
+        crate::card_small::kind(self.card.is_some(), plain, self.len.next_multiple_of(1 << 16), crate::card_small::small_below())
+    }
+
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
@@ -5217,7 +5330,11 @@ impl Shadow {
         // SAFETY: `buf` is a live D3D12 buffer created by `make`.
         let gpu = unsafe { buf.GetGPUVirtualAddress() };
         let _ = card.before.set((buf, gpu));
-        CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+        let hashes = card_hash_held(card.size);
+        CARD_BYTES[1].fetch_add(hashes, Ordering::Relaxed);
+        if !self.window && crate::card_small::is_small(card.size) {
+            crate::card_small::hashed(hashes);
+        }
         true
     }
 
@@ -6036,11 +6153,22 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let (buffer, card) = match card_for(size) {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
+                // (Small ones, `VICTORY_CARD_BUFFERS_MIN_KB`, are thousands,
+                // most made in the frame a scene starts: counted on the line
+                // "small title buffers on the card", named in the debug log.)
+                if crate::card_small::is_small(size) {
+                    tracing::debug!(
+                        start = format_args!("{:#x}", key.0),
+                        len,
+                        "a small buffer's host copy is in the card's memory"
+                    );
+                } else {
+                    tracing::info!(
+                        start = format_args!("{:#x}", key.0),
+                        len,
+                        "a buffer's host copy is in the card's memory"
+                    );
+                }
                 let card = Card {
                     staging: buffer,
                     before: std::sync::OnceLock::new(),
