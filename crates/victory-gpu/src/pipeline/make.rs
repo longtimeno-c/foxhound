@@ -184,7 +184,6 @@ impl Pending {
 /// "being made"; `None` if it has one. (A pipeline left out is never made:
 /// it was counted as "being made" in every frame, some 630 indirect
 /// ray-tracing resolves a frame in gameplay, while no pipeline was queued.)
-#[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     if let Some(why) = p.left_out {
         return Some(format!("left out on purpose: {why}"));
@@ -200,9 +199,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
-                format!("refused {:?}", p.shaders)
+                format!("refused by the driver: {}", hashes(p))
             } else {
-                failed.join(" + ")
+                format!("does not translate: {}", failed.join(" + "))
             })
         }
     }
