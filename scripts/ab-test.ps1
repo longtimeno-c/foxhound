@@ -1,0 +1,238 @@
+# A/B test: runs your copy of the title several times with different sets of switches, in an interleaved order
+# (A B B A, or A B C C B A, repeated), stops each run after a fixed time and keeps every run's log. Then
+# scripts\ab-summary.py puts the runs side by side. docs\ab-testing.md walks through a first session.
+#
+#   .\scripts\ab-test.ps1 -List                                              the presets
+#   .\scripts\ab-test.ps1 -Exe 'E:\Game\MyCopy' -Variants base,prep-split     A = base, B = prep-split, A B B A
+#   .\scripts\ab-test.ps1 -Exe ... -Variants base,prep-split -Repeat 2 -Seconds 300 -Warmup 30
+#   .\scripts\ab-test.ps1 -Exe ... -Variants base,mine -Custom @{ mine = @{ VICTORY_SOMETHING = '1' } }
+#   .\scripts\ab-test.ps1 -Exe ... -Variants card-unset,card-64,card-256 -Auto
+#
+# Every run starts with play-foxhound.ps1's switch set (plus -Dlss, -FrameGen, -Res, -Fps, -Build as given here),
+# then the variant's switches on top, plus VICTORY_BENCHMARK=1 so that every frame's time is logged. Before the
+# first run, shaders and pipelines are prepared once per variant (play-foxhound.ps1 -PrepareOnly), so no run
+# translates while it is measured.
+#
+# A run: the title starts; you load your save and go to the start of your route; you press Enter in this window;
+# the run then lasts -Warmup + -Seconds (the warm-up is left out of the numbers) and the title is closed. With
+# -Auto nothing is asked: the clock starts at the first frame shown (for a scene the title reaches by itself).
+#
+# Logs go to %LOCALAPPDATA%\foxhound\ab-results\<date-time>\, never into the repository. Run from a normal
+# window, not as administrator.
+param(
+    [string]$Exe,
+    # Names of presets (below, or -List) or of -Custom entries; the first is the one the others are compared with.
+    [string[]]$Variants = @('base', 'prep-split'),
+    # Your own variants: @{ name = @{ VICTORY_X = '1'; ... }; ... }. A name equal to a preset's replaces it.
+    [hashtable]$Custom = @{},
+    # Seconds measured in each run, after the warm-up.
+    [ValidateRange(10, 7200)][int]$Seconds = 180,
+    # Seconds at the start of each run left out of the numbers (scene still streaming in, caches cold).
+    [ValidateRange(0, 600)][int]$Warmup = 20,
+    # How many times the whole interleaved block (A B B A) is run.
+    [ValidateRange(1, 20)][int]$Repeat = 1,
+    # Seconds of rest between runs (the processor and card cool down a little; the disk settles).
+    [ValidateRange(0, 600)][int]$Rest = 15,
+    # Measuring starts at the first frame shown, without asking for Enter.
+    [switch]$Auto,
+    # Passed to play-foxhound.ps1 for every run.
+    [ValidateSet('diag', 'release')][string]$Build = 'release',
+    [ValidateSet('1440', '3440', '1080to1440', '4k')][string]$Res = '1440',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
+    [switch]$FrameGen,
+    [switch]$SeriesS,
+    [ValidateRange(0, 1000)][int]$Fps = 0,
+    # The process priority of the title (the launcher's recommended setting is High).
+    [ValidateSet('Normal', 'AboveNormal', 'High')][string]$Priority = 'High',
+    # Skips preparing shaders and pipelines before the first run.
+    [switch]$NoPrepare,
+    # Prints the presets and what they set, and stops.
+    [switch]$List
+)
+
+# The presets. Each is a set of switches put on top of play-foxhound.ps1's; '0' switches off what that script
+# sets. Add your own here (one line each) or pass -Custom.
+$presets = [ordered]@{
+    'base'          = @{}
+    # docs/split-preparing-thread.md: the lists' preludes recorded by the sending thread
+    'prep-split'    = @{ VICTORY_PREP_SPLIT = '1' }
+    # docs/placed-reads.md: fills that read a copy's destination done on the card (run 8 times or more: the
+    # picture fault showed in 2 runs of 4)
+    'placed-reads'  = @{ VICTORY_PLACED_READS = '1' }
+    # docs/card-buffers.md: which title buffers get their copy in the card's memory (play-foxhound sets 64;
+    # 0 counts as unset)
+    'card-unset'    = @{ VICTORY_CARD_BUFFERS_MIN_KB = '0' }
+    'card-64'       = @{ VICTORY_CARD_BUFFERS_MIN_KB = '64' }
+    'card-256'      = @{ VICTORY_CARD_BUFFERS_MIN_KB = '256' }
+    # The address-space walk behind the memory map line (diagnostics builds only: use -Build diag; it costs
+    # time itself, so compare it with base on -Build diag as well)
+    'memory-map'    = @{ VICTORY_MEMORY_MAP = '1' }
+    # Upstream PR candidates (docs/pr-candidates.md), off by default until measured:
+    # #404, the list of steps done on the card recorded on a thread of its own
+    'card-rec'      = @{ VICTORY_CARD_REC = '1' }
+    # #287, a texture's blind hash done once a frame while it finds the texture unchanged (may be a frame stale)
+    'blind-once'    = @{ VICTORY_TEXTURE_BLIND_ONCE = '1' }
+}
+
+$repo = Split-Path $PSScriptRoot -Parent
+$play = Join-Path $PSScriptRoot 'play-foxhound.ps1'
+foreach ($k in $Custom.Keys) { $presets[$k] = $Custom[$k] }
+
+if ($List) {
+    foreach ($name in $presets.Keys) {
+        $set = $presets[$name]
+        $text = if ($set.Count) { ($set.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ' } else { '(play-foxhound.ps1''s switches only)' }
+        '{0,-14} {1}' -f $name, $text
+    }
+    return
+}
+if (-not $Exe) { Write-Host 'Give the title: -Exe <folder or .exe>. -List shows the presets.'; return }
+$unknown = @($Variants | Where-Object { -not $presets.Contains($_) })
+if ($unknown.Count) { Write-Host "Unknown variant(s): $($unknown -join ', '). -List shows the presets; -Custom adds your own."; return }
+if (@($Variants | Select-Object -Unique).Count -ne $Variants.Count) { Write-Host 'A variant is named twice.'; return }
+if ($Variants.Count -lt 2) { Write-Host 'Give two variants or more (the first is the one compared with).'; return }
+$victory = Join-Path $repo "target\$Build\victory.exe"
+if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README)."; return }
+if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
+# A folder in place of the executable: the one .exe in it (as play-foxhound.ps1 picks it).
+if (Test-Path -LiteralPath $Exe -PathType Container) {
+    $found = @(Get-ChildItem -LiteralPath $Exe -Filter *.exe -File)
+    if ($found.Count -gt 1) { $found = @($found | Where-Object Name -like 'game*') }
+    if ($found.Count -ne 1) { Write-Host "$Exe is a folder without one clear executable: give the title's .exe."; return }
+    $Exe = $found[0].FullName
+}
+
+# The order: A B, then B A (A B C C B A for three), the whole block -Repeat times.
+$block = @($Variants) + @($Variants[($Variants.Count - 1)..0])
+$order = @(); for ($r = 0; $r -lt $Repeat; $r++) { $order += $block }
+$perRun = $Warmup + $Seconds
+$out = Join-Path $env:LOCALAPPDATA ('foxhound\ab-results\{0:yyyyMMdd-HHmmss}' -f (Get-Date))
+New-Item -ItemType Directory -Force $out | Out-Null
+
+# What every run is started with, passed through to play-foxhound.ps1.
+function Play-Args([hashtable]$more) {
+    $a = @{ Exe = $Exe; Build = $Build; Res = $Res; Dlss = $Dlss; More = $more }
+    if ($FrameGen) { $a.FrameGen = $true }
+    if ($SeriesS) { $a.SeriesS = $true }
+    if ($Fps -gt 0) { $a.Fps = $Fps }
+    $a
+}
+function Variant-Switches([string]$name) {
+    $more = @{ VICTORY_BENCHMARK = '1' }
+    foreach ($e in $presets[$name].GetEnumerator()) { $more[$e.Name] = [string]$e.Value }
+    $more
+}
+# Sets this window's VICTORY_* variables to the run's (play-foxhound.ps1 clears the old ones and sets its own;
+# with -PrepareOnly -NoPrepare it does only that).
+function Set-Switches([string]$name) {
+    $a = Play-Args (Variant-Switches $name)
+    & $play @a -PrepareOnly -NoPrepare | Out-Null
+}
+# Whether the run's output so far has a frame-time line (read without blocking the run's writing).
+function Test-Shown([string]$file) {
+    try {
+        $s = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try { return ([IO.StreamReader]::new($s)).ReadToEnd().Contains('frame times:') } finally { $s.Dispose() }
+    } catch { return $false }
+}
+function Switch-Text {
+    (Get-ChildItem Env:VICTORY_* | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
+}
+
+$minutes = [math]::Ceiling(($order.Count * ($perRun + 60 + $Rest)) / 60)
+Write-Host "A/B test: $($order.Count) runs in the order $($order -join ' '), each $Warmup s warm-up + $Seconds s measured."
+Write-Host "About $minutes minutes plus loading. Results: $out"
+$plan = @(
+    "# ab-test $(Get-Date -Format s); exe=$Exe build=$Build res=$Res dlss=$Dlss framegen=$FrameGen seriess=$SeriesS fps=$Fps priority=$Priority"
+    "# warmup=$Warmup seconds=$Seconds repeat=$Repeat auto=$Auto order: $($order -join ' ')"
+)
+foreach ($name in $Variants) {
+    $set = $presets[$name]
+    $plan += "variant $name : " + (($set.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
+}
+[IO.File]::WriteAllLines((Join-Path $out 'plan.txt'), $plan)
+
+# Saved so that the window's own switches come back at the end.
+$saved = @(Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Value = $_.Value } })
+try {
+    if (-not $NoPrepare) {
+        foreach ($name in $Variants) {
+            Write-Host "Preparing shaders and pipelines for '$name'..."
+            $a = Play-Args (Variant-Switches $name)
+            & $play @a -PrepareOnly
+        }
+    }
+    $n = 0
+    foreach ($name in $order) {
+        $n++
+        Set-Switches $name
+        $switches = Switch-Text
+        $log = Join-Path $out ('{0:D2}-{1}.log' -f $n, $name)
+        $errFile = "$log.stderr"; $outFile = "$log.stdout"
+        Write-Host ''
+        Write-Host "=== Run $n of $($order.Count): $name ==="
+        $p = Start-Process -FilePath $victory -ArgumentList @('run', "`"$Exe`"", '--console', $(if ($SeriesS) { 'series-s' } else { 'series-x' }), '--execute') `
+            -WorkingDirectory $repo -RedirectStandardError $errFile -RedirectStandardOutput $outFile -NoNewWindow -PassThru
+        $started = [DateTime]::UtcNow
+        Start-Sleep -Milliseconds 500
+        try { $p.PriorityClass = [Diagnostics.ProcessPriorityClass]::$Priority } catch { }
+        $from = $null
+        if ($Auto) {
+            # The clock starts at the first frame-time line (a frame was shown).
+            while (-not $p.HasExited) {
+                if (Test-Shown $errFile) { break }
+                Start-Sleep -Seconds 1
+            }
+            $from = [DateTime]::UtcNow
+        } else {
+            Write-Host 'Load your save and go to the start of your route. Then come back to this window and press Enter'
+            Write-Host '(the same place and the same route in every run).'
+            [void](Read-Host)
+            $from = [DateTime]::UtcNow
+        }
+        if (-not $p.HasExited) {
+            Write-Host "Measuring: $Warmup s warm-up, then $Seconds s. Play your route; the title is closed at the end."
+            $end = $from.AddSeconds($perRun)
+            while (-not $p.HasExited -and [DateTime]::UtcNow -lt $end) {
+                $left = [int]($end - [DateTime]::UtcNow).TotalSeconds
+                Write-Progress -Activity "Run $n of $($order.Count): $name" -Status "$left s left" -PercentComplete ([math]::Min(100, 100 * ($perRun - $left) / $perRun))
+                Start-Sleep -Seconds 1
+            }
+            Write-Progress -Activity "Run $n" -Completed
+        }
+        $stopped = [DateTime]::UtcNow
+        $crashed = $p.HasExited
+        if (-not $crashed) {
+            # The launcher ends the title the same way (Process.Kill); /T also ends what it started.
+            & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null
+            $p.WaitForExit(15000) | Out-Null
+        } else {
+            Write-Host "The title ended by itself after $([int]($stopped - $started).TotalSeconds) s (exit code $($p.ExitCode)): this run is marked as ended early."
+        }
+        # One log per run: what was run, when measuring began and ended, then everything the run wrote.
+        $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false))
+        try {
+            $writer.WriteLine("# ab-test variant=$name run=$n warmup=$Warmup seconds=$Seconds measure_from=$($from.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')) stopped=$($stopped.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')) ended_early=$crashed")
+            $writer.WriteLine("# switches: $switches")
+            foreach ($f in $errFile, $outFile) {
+                if (Test-Path $f) { foreach ($line in [IO.File]::ReadLines($f)) { $writer.WriteLine($line) } }
+            }
+        } finally { $writer.Dispose() }
+        Remove-Item $errFile, $outFile -ErrorAction SilentlyContinue
+        Write-Host "Log: $log"
+        if ($n -lt $order.Count -and $Rest -gt 0) { Write-Host "Resting $Rest s..."; Start-Sleep -Seconds $Rest }
+    }
+} finally {
+    Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+    foreach ($s in $saved) { Set-Item "Env:$($s.Name)" $s.Value }
+}
+
+Write-Host ''
+$python = Get-Command python, py -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($python) {
+    $summary = Join-Path $out 'summary.txt'
+    & $python.Source -I (Join-Path $PSScriptRoot 'ab-summary.py') $out | Tee-Object -FilePath $summary
+    Write-Host "Summary saved: $summary"
+} else {
+    Write-Host "No Python found. Summarise later with: python -I scripts\ab-summary.py `"$out`""
+}

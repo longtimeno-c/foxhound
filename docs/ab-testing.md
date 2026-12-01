@@ -1,0 +1,152 @@
+# A/B testing switch sets
+
+Does a switch make the game faster? One run can't tell you: scenes, heat and caches change from run to run.
+The A/B kit runs the game several times, switching between two (or more) sets of switches in an interleaved
+order (A B B A), stops each run after a fixed time, and puts the results side by side in one table.
+
+- `scripts\ab-test.ps1` starts and stops the runs and keeps their logs.
+- `scripts\ab-summary.py` reads the logs and prints the table. `ab-test.ps1` runs it for you at the end.
+
+Logs go to `%LOCALAPPDATA%\foxhound\ab-results\<date-time>\`, never into the repository.
+
+## Before the first session
+
+1. Build foxhound (README, "Build"): `cargo build --release --locked -p victory`.
+2. Start the game once the normal way (`.\scripts\play-foxhound.ps1 -Exe <your game folder>`), load your save,
+   and quit. That first start translates shaders and fills the caches. Never judge a first start.
+3. Pick a **route**: a place you can reach from your save in a minute, and something you can repeat for three
+   minutes. A heavy street, a drive along the same road, or a cutscene you can replay. **Every run must play
+   the same route**, or the numbers compare scenes, not switches.
+4. Close heavy background programs (browser with video, game launchers, downloads).
+
+## Your first session (copy and paste)
+
+Open PowerShell in the foxhound folder (not as administrator). Replace `E:\Game\MyCopy` with your game folder.
+
+See the presets:
+
+```powershell
+.\scripts\ab-test.ps1 -List
+```
+
+Compare today's settings (`base`) with the split preparing thread (`prep-split`), three minutes each, A B B A:
+
+```powershell
+.\scripts\ab-test.ps1 -Exe 'E:\Game\MyCopy' -Variants base,prep-split
+```
+
+What happens:
+
+1. Shaders and pipelines are prepared once for each variant (a few minutes the first time, seconds after).
+2. Run 1 starts the game. **Load your save, go to the start of your route, then click this PowerShell window
+   and press Enter.** (Alt+Tab gets you there.)
+3. Go back to the game and play your route. The first 20 seconds are a warm-up and are not counted. After
+   20 + 180 seconds the game is closed for you.
+4. After 15 seconds of rest the next run starts. Same thing again, 4 runs in all (about 20 minutes).
+5. At the end the table is printed and saved as `summary.txt` beside the logs.
+
+More runs give a surer answer. `-Repeat 2` runs A B B A A B B A:
+
+```powershell
+.\scripts\ab-test.ps1 -Exe 'E:\Game\MyCopy' -Variants base,prep-split -Repeat 2
+```
+
+Other comparisons:
+
+```powershell
+# Three card-buffer sizes: card-unset, card-64, card-256, then back (A B C C B A)
+.\scripts\ab-test.ps1 -Exe 'E:\Game\MyCopy' -Variants card-64,card-unset,card-256
+# Placed reads: run it at least 8 times, the picture fault showed in 2 runs of 4. Watch skin and dark water.
+.\scripts\ab-test.ps1 -Exe 'E:\Game\MyCopy' -Variants base,placed-reads -Repeat 4
+# Your own switch set
+.\scripts\ab-test.ps1 -Exe 'E:\Game\MyCopy' -Variants base,mine -Custom @{ mine = @{ VICTORY_SOMETHING = '1' } }
+# Longer runs, longer warm-up
+.\scripts\ab-test.ps1 -Exe 'E:\Game\MyCopy' -Variants base,prep-split -Seconds 300 -Warmup 30
+# No Enter key: measuring starts as soon as a frame is shown (only for something the game reaches on its own)
+.\scripts\ab-test.ps1 -Exe 'E:\Game\MyCopy' -Variants base,prep-split -Auto
+```
+
+The script also takes play-foxhound's `-Dlss`, `-FrameGen`, `-Res`, `-SeriesS`, `-Fps` and `-Build`, and
+`-Priority` (`High` by default, as the launcher recommends). They apply to every run, so they never differ
+between A and B.
+
+To summarise a results folder again (with another warm-up, or another noise level):
+
+```powershell
+python -I scripts\ab-summary.py "$env:LOCALAPPDATA\foxhound\ab-results\20261201-200000" --warmup 30 --noise 5
+```
+
+It also reads normal foxhound logs (`%LOCALAPPDATA%\victory\logs\*.log`). Each file is then its own column,
+and measuring starts at its first frame line plus `--warmup`.
+
+## Presets
+
+| Preset | Switches on top of play-foxhound.ps1's | About |
+|---|---|---|
+| `base` | none | today's settings, the one to compare with |
+| `prep-split` | `VICTORY_PREP_SPLIT=1` | docs/split-preparing-thread.md |
+| `placed-reads` | `VICTORY_PLACED_READS=1` | docs/placed-reads.md. Look for noise on skin and water too |
+| `card-unset` / `card-64` / `card-256` | `VICTORY_CARD_BUFFERS_MIN_KB=0` / `64` / `256` | docs/card-buffers.md. 64 is what base has |
+| `memory-map` | `VICTORY_MEMORY_MAP=1` | the memory map line; diagnostics build only (`-Build diag`) |
+| `card-rec` | `VICTORY_CARD_REC=1` | upstream PR #404, the card's steps recorded on a thread of their own |
+| `blind-once` | `VICTORY_TEXTURE_BLIND_ONCE=1` | upstream PR #287. A texture may be one frame stale: look for it |
+
+Every run also gets `VICTORY_BENCHMARK=1`, so every frame's time is logged. To add a preset, add one line to
+the `$presets` table at the top of `scripts\ab-test.ps1`.
+
+## Reading the table
+
+The first variant is the one compared with. Each other column shows its value and the change against the
+first: **better**, **WORSE**, or **noise** when the change is under 5 %. A change with no "better" or "worse"
+is a counter to read, not to rank.
+
+| Row | What it means |
+|---|---|
+| frames measured, minutes measured | How much was counted, warm-up left out. Under a minute per variant is too little |
+| frame time median, ms | The typical frame. 33.3 ms is the game's 30 fps target. **The main number** |
+| frame time mean, ms | The average. Higher than the median when there are hitches |
+| frame time p95 / p99, ms | The slowest 5 % / 1 % of frames start here. These are what you feel as stutter |
+| frames over 50 / 100 ms per minute | Visible hitches, and bad ones, per minute |
+| fps (frame-rate line) | Frames a second, from the log line every 5 seconds |
+| draws per frame | How heavy the scenes were. Very different numbers mean the runs played different scenes |
+| submitting thread, ms/frame | The time of the one thread that limits the frame rate (README). The split and #404 aim at it |
+| preparing / copies / on the GPU | The frame line's split: CPU preparing, of it copies, and waiting for the card |
+| submit cpu (benchmark) | The same thread's time as the benchmark line counts it |
+| preludes by submitting / sending thread | `VICTORY_PREP_SPLIT`: the work should move from the first to the second |
+| sending thread worked; waits for the sending thread | The second thread's load. If the waits grow by what the first thread lost, nothing was won |
+| VRAM in use (mean, peak); VRAM budget | The card's memory. Close to the budget means textures can start to wait |
+| shared memory, process commit, commit left | PC memory. "Commit left" near zero means a crash is near (page file, CLAUDE.md step 4) |
+| placed reads rows | `VICTORY_PLACED_READS` counters (docs/placed-reads.md, "Reading the counters") |
+| small card copies; card sides taken+recorded; MB sent up | `VICTORY_CARD_BUFFERS_MIN_KB` counters (docs/card-buffers.md, "Counters") |
+| run-to-run spread of median, % | How much one variant's runs differed from each other. If it's bigger than the difference between variants, run more |
+
+Under the table, one line per variant lists what changed beyond noise.
+
+## Keep or drop
+
+Keep a switch (it's worth turning on) when **all** of these hold:
+
+1. The **median** or the **p99** frame time is better beyond noise, and neither one is WORSE.
+2. Frames over 50 ms per minute aren't WORSE.
+3. The run-to-run spread is smaller than the gain. If it isn't, run `-Repeat 2` again before you decide.
+4. You saw nothing wrong on screen: textures, shadows, skin, water, flicker, no crash ("ENDED EARLY" in the run
+   list means the game closed by itself).
+
+Drop it when the frame times are WORSE, or when anything looks wrong on screen, whatever the numbers say.
+When everything is noise, the switch doesn't matter on your PC: leave it at its default.
+
+Write the result down (date, PC, route, the table) in docs/findings.md or the switch's own doc, so the next person
+doesn't have to measure it again.
+
+## Limits
+
+- The kit can't load your save or play the route. You do that, and how alike your runs are decides how much
+  the table is worth.
+- The game is closed by ending its process (as the launcher does), not through its menu. Don't let a run end in
+  the middle of a save.
+- Changing switches can make the first start of a variant translate shaders. The preparing step before the first
+  run handles that. If a run still stutters at the start, raise `-Warmup`.
+- `memory-map` does something only in a diagnostics build, and diagnostics builds are slower. Compare it only
+  with `base` on `-Build diag`.
+- For switch pairs that can change while the game runs, a diagnostics build also has `VICTORY_AB` (crates/victory-gpu/src/ab.rs): it
+  flips switches every few seconds within one run, which removes the run-to-run scene differences.
