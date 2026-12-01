@@ -3602,6 +3602,9 @@ struct Handoff {
     slots: Option<card_steps::Slots>,
     /// Its lists' preludes, to record ([`prep_split`]).
     preludes: Vec<PreludeRecording>,
+    /// Set when the list of its steps on the card is recorded, if that is done
+    /// aside (`card_steps::record_aside`): waited for before its lists are sent.
+    card_recorded: Option<std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -6749,6 +6752,10 @@ impl Host {
             stage.next("sending: the slots steps on the card fill");
             slots.write();
         }
+        // The list of the steps on the card, if recorded aside (`card_steps::record_aside`).
+        if let Some(recorded) = h.card_recorded.take() {
+            card_steps::wait_recorded(&recorded);
+        }
         split.part(15);
         stage.next("sending: the lists");
         // When it runs on the card, for the timeline.
@@ -7319,6 +7326,7 @@ impl Host {
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
                 preludes: preludes.unwrap_or_default(),
+                card_recorded: own.as_ref().and_then(card_steps::Taken::recorded),
             };
             let sent = Sent {
                 number: this_submission,
@@ -7332,6 +7340,11 @@ impl Host {
             batch.give_back();
             working(was_working);
             return Some((submitted, sent));
+        }
+        // The list of the steps on the card, if recorded aside (`card_steps::record_aside`),
+        // before the lists go to the queue.
+        if let Some(own) = &own {
+            own.wait_recorded();
         }
         stage.next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
@@ -7975,6 +7988,29 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+    }
+
+    /// Whether [`HostList::close`] would record nothing but the close itself: no indirect
+    /// executions held, no twin to bring back to its depth texture, no texture to copy back, no
+    /// scratch buffer to move back to the common state, no budget to copy out, no refreshes
+    /// still to come (and, in diagnostics builds, no timestamps). A list of the steps done on
+    /// the card is closed on another thread only then (`card_steps::record_aside`).
+    pub(crate) fn close_bare(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if self.stamps().is_some() {
+            return false;
+        }
+        if self.holding.load(Ordering::Relaxed) || self.coming.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return false;
+        }
+        if self.twins.lock().unwrap_or_else(|e| e.into_inner()).values().any(|u| u.behind[0] == Some(true) || u.late) {
+            return false;
+        }
+        if self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1 != 0 {
+            return false;
+        }
+        let deferred = self.deferred();
+        deferred.back_wanted.is_empty() && deferred.indirect_readable == 0 && !deferred.budget_zeroed
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this

@@ -121,6 +121,105 @@ fn placed_reads() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_READS"))
 }
 
+/// Whether the list of steps done on the card is recorded on a thread of its own,
+/// `victory-card-rec` (`VICTORY_CARD_REC=1`; off: on the submitting thread, as before). Upstream
+/// readmet3xt-lab/foxhound#404 (leixner): card_steps 5.2 to 3.3 ms and the submitting thread 41.5
+/// to 37.0 ms p50 on a Ryzen 7 5700X + RTX 3070, not measured here yet.
+///
+/// What is decided (the steps, their places, the refreshes, the declared writes) is still
+/// decided on the submitting thread; only the copies and barriers into the list and its close go
+/// aside. The list goes to the queue only after that recording is done: a submission sent by the
+/// submitting thread waits for it before it is sent, a published one ([`split_send`]) on the
+/// sender, after its preludes ([`prep_split`]) and slots. Only a list whose close would record
+/// nothing of its own ([`HostList::close_bare`]) is recorded aside; any other is recorded and
+/// closed here, as before, and counted on the frame-rate line.
+pub(super) fn record_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_REC"))
+}
+
+/// With [`record_aside`], since the last frame-rate line: lists recorded aside, and those
+/// recorded here because their close had something of its own to record.
+static ASIDE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Set when a list recorded aside ([`record_aside`]) is closed.
+type Recorded = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+/// What `victory-card-rec` records ([`record_aside`]): the levels of [`record`], with the buffers
+/// held until it is done.
+struct CardRecordJob {
+    list: ID3D12GraphicsCommandList,
+    between: ID3D12Resource,
+    levels: Vec<CardLevel>,
+}
+
+/// One level's reads and writes for [`record`], the buffers held.
+type CardLevel = (Vec<(ID3D12Resource, u64, u64, u64)>, Vec<(ID3D12Resource, u64, u64, u64)>);
+
+// SAFETY: D3D12 objects are free-threaded; the list is recorded by this job
+// alone: nothing else records into it, sends it or resets it until its
+// [`Recorded`] is set ([`Taken::wait_recorded`]).
+unsafe impl Send for CardRecordJob {}
+
+impl CardRecordJob {
+    fn run(self) {
+        for (i, (reads, writes)) in self.levels.iter().enumerate() {
+            let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = reads.iter().map(|(b, o, a, l)| (b, *o, *a, *l)).collect();
+            let writes: Vec<(&ID3D12Resource, u64, u64, u64)> = writes.iter().map(|(b, o, a, l)| (b, *o, *a, *l)).collect();
+            record(i == 0, &self.list, &self.between, &reads, &writes);
+        }
+        // SAFETY: the open list this job alone records (see above).
+        if let Err(e) = unsafe { self.list.Close() } {
+            fail(format_args!(
+                "a host card_steps command list did not close ({e}): a command recorded into it was invalid"
+            ));
+        }
+    }
+}
+
+/// `job` done on `victory-card-rec` (started at the first); here if the thread could not be made.
+fn record_async(job: CardRecordJob) -> Recorded {
+    type Task = Box<dyn FnOnce() + Send>;
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Task>>>> = OnceLock::new();
+    let done: Recorded = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let signal = done.clone();
+    let task: Task = Box::new(move || {
+        job.run();
+        *signal.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        signal.1.notify_all();
+    });
+    let thread = THREAD.get_or_init(|| {
+        let (send, recv) = std::sync::mpsc::channel::<Task>();
+        std::thread::Builder::new()
+            .name("victory-card-rec".into())
+            .spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-card-rec");
+                for task in recv {
+                    task();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match thread {
+        Some(send) => {
+            if let Err(err) = send.lock().unwrap_or_else(|e| e.into_inner()).send(task) {
+                (err.0)();
+            }
+        }
+        None => task(),
+    }
+    done
+}
+
+/// Until `recorded` is set.
+pub(super) fn wait_recorded(recorded: &Recorded) {
+    let mut finished = recorded.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !*finished {
+        finished = recorded.1.wait(finished).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// Fills of `does` that stand behind a copy at its place, read nothing but bytes it writes and
 /// would have to be done on the card (flights write what the copy reads or writes, or what
 /// the fill reads): they are made to read the same bytes where the copy takes them from.
@@ -1046,11 +1145,14 @@ static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
 pub(super) struct Taken {
-    own: Own,
+    /// (Always there; taken out only when it has landed.)
+    own: Option<Own>,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     /// The slots it fills, if they are written later ([`Host::card_steps`]).
     slots: Option<Slots>,
+    /// With [`record_aside`]: set when the list is recorded and closed.
+    recorded: Option<Recorded>,
 }
 
 /// The descriptor slots a submission's steps on the card fill: each is
@@ -1089,7 +1191,20 @@ impl Slots {
 
 impl Taken {
     pub(super) fn list(&self) -> &HostList {
-        &self.own.list
+        &self.own.as_ref().unwrap_or_else(|| unreachable!("a landed list of steps on the card")).list
+    }
+
+    /// With [`record_aside`]: what is set when the list is recorded and closed, for the thread
+    /// that sends it to wait for ([`wait_recorded`]).
+    pub(super) fn recorded(&self) -> Option<Recorded> {
+        self.recorded.clone()
+    }
+
+    /// With [`record_aside`]: until the list is recorded and closed.
+    pub(super) fn wait_recorded(&self) {
+        if let Some(recorded) = &self.recorded {
+            wait_recorded(recorded);
+        }
     }
 
     /// The slots left for later, to write before the submission's lists go
@@ -1113,11 +1228,21 @@ impl Taken {
     }
 
     /// The submission has run and landed: the list and its buffer are free.
-    pub(super) fn landed(self) {
-        // The host copies its steps held go; its commands stay until the
-        // next use resets it.
-        drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+    pub(super) fn landed(mut self) {
+        self.wait_recorded();
+        if let Some(own) = self.own.take() {
+            // The host copies its steps held go; its commands stay until the
+            // next use resets it.
+            drop(std::mem::take(&mut *own.list.deferred()));
+            POOL.lock().unwrap_or_else(|e| e.into_inner()).push(own);
+        }
+    }
+}
+
+impl Drop for Taken {
+    /// (With [`record_aside`]: the list and its buffers are not let go while it is recorded.)
+    fn drop(&mut self) {
+        self.wait_recorded();
     }
 }
 
@@ -1341,7 +1466,45 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
-        for level in 0..=levels {
+        // With [`record_aside`]: the same levels, the buffers held, recorded and the list closed
+        // by `victory-card-rec`. (Only a list whose close records nothing of its own: else here.)
+        let aside = record_aside() && {
+            let bare = own.list.close_bare();
+            ASIDE[usize::from(!bare)].fetch_add(1, Ordering::Relaxed);
+            bare
+        };
+        let recorded = aside.then(|| {
+            let levels = (0..=levels)
+                .map(|level| {
+                    let reads = read_spans
+                        .iter()
+                        .filter(|s| s.level == level)
+                        .map(|s| {
+                            let from = &read_from[s.first];
+                            (from.buffer.clone(), from.offset(s.src as u64), s.at, s.len as u64)
+                        })
+                        .collect();
+                    let writes = ops
+                        .iter()
+                        .filter(|op| op.level == level)
+                        .filter_map(|op| match &op.to {
+                            To::Copy(to, dst) => Some((to.buffer.clone(), to.offset(*dst as u64), op.at, op.len as u64)),
+                            To::Buffer(buffer) => Some((buffer.clone(), 0, op.at, op.len as u64)),
+                            To::Slot(..) => None,
+                        })
+                        .collect();
+                    (reads, writes)
+                })
+                .collect();
+            // As [`HostList::close`] marks it; the rest of that close records nothing here.
+            own.list.left_open[0].store(0, Ordering::Release);
+            record_async(CardRecordJob {
+                list: own.list.list.clone(),
+                between: own.between.clone(),
+                levels,
+            })
+        });
+        for level in (0..=levels).filter(|_| !aside) {
             // One copy for each span of places of this level.
             let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
                 .iter()
@@ -1362,7 +1525,9 @@ impl Host {
             }
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
-        own.list.close();
+        if !aside {
+            own.list.close();
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
@@ -1421,10 +1586,11 @@ impl Host {
         noted(&ops);
         spent.end();
         Ok(Some(Taken {
-            own,
+            own: Some(own),
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
             slots,
+            recorded,
         }))
     }
 
@@ -1500,6 +1666,14 @@ pub(super) fn log(frames: f64) {
         d[4],
     );
     // (Only with the switch on: the log is as it was without it.)
+    if record_aside() {
+        tracing::info!(
+            "lists of steps on the card recorded aside, per frame (VICTORY_CARD_REC): {:.2}; recorded here, their close \
+             recording something of its own: {:.2}",
+            ASIDE[0].swap(0, Ordering::Relaxed) as f64 / frames,
+            ASIDE[1].swap(0, Ordering::Relaxed) as f64 / frames,
+        );
+    }
     if placed_reads() {
         let g: Vec<f64> = GUARDS.iter().map(|g| g.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
