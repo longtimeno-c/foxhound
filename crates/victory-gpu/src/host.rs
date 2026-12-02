@@ -1583,6 +1583,66 @@ fn prep_split() -> bool {
 /// and nanoseconds.
 static PRELUDES_RECORDED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether a submission's lists' preludes are recorded side by side on the
+/// helper threads ([`crate::shadow::wide_each`]) once all of them are worked
+/// out, instead of one by one (`VICTORY_PRELUDES_WIDE=1`; off: one by one,
+/// as before). By the submitting thread after the lists' steps, or with
+/// [`prep_split`] by the thread that sends. Upstream
+/// readmet3xt-lab/foxhound#337 (leixner), adapted to [`PreludeRecording`]:
+/// list_steps 1.5 ms and the submitting thread 1.4 ms less a frame (median)
+/// on a Ryzen 7 5700X + RTX 3070, `VICTORY_WIDE_THREADS=8`; not measured
+/// here yet.
+///
+/// What each prelude does is still worked out where it was, in the lists'
+/// order ([`HostList::prelude`]); only the recordings wait, and nothing reads
+/// a prelude before its submission is sent. Each prelude has an allocator
+/// and a list of its own, so different ones can be recorded at once; a
+/// prelude named twice in one submission (a list submitted twice) is
+/// recorded twice, in order: the recordings go in rounds in which no prelude
+/// stands twice, one round after another ([`record_preludes_wide`]). The
+/// helper threads are those that copy title buffers, which another
+/// submission's preparing may be using meanwhile when the sender records.
+fn preludes_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PRELUDES_WIDE"))
+}
+
+/// With [`preludes_wide`], since the last frame line: rounds of preludes
+/// recorded side by side, and their nanoseconds (wall time).
+static PRELUDES_WIDE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Records `preludes` in their order, side by side on the helper threads
+/// ([`preludes_wide`]): in rounds in which no prelude (by its allocator)
+/// stands twice. Counted as the submitting thread's (`by_sender` false) or
+/// the sender's in [`PRELUDES_RECORDED`].
+fn record_preludes_wide(preludes: Vec<PreludeRecording>, by_sender: bool) {
+    let mut round: Vec<PreludeRecording> = Vec::new();
+    for prelude in preludes {
+        if round.iter().any(|r| r.allocator.as_raw() == prelude.allocator.as_raw()) {
+            record_round(std::mem::take(&mut round), by_sender);
+        }
+        round.push(prelude);
+    }
+    record_round(round, by_sender);
+}
+
+/// One round of [`record_preludes_wide`]: preludes that are all different.
+fn record_round(round: Vec<PreludeRecording>, by_sender: bool) {
+    if round.len() < 2 {
+        round.into_iter().for_each(|prelude| prelude.record_counted(by_sender));
+        return;
+    }
+    let began = std::time::Instant::now();
+    let jobs: Vec<Mutex<Option<PreludeRecording>>> = round.into_iter().map(|p| Mutex::new(Some(p))).collect();
+    crate::shadow::wide_each(jobs.len(), move |i| {
+        if let Some(prelude) = jobs[i].lock().unwrap_or_else(|e| e.into_inner()).take() {
+            prelude.record_counted(by_sender);
+        }
+    });
+    PRELUDES_WIDE[0].fetch_add(1, Ordering::Relaxed);
+    PRELUDES_WIDE[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
 /// A prelude worked out by the submitting thread and left for the thread that
 /// sends to record ([`prep_split`]): its list, and what goes into it.
 struct PreludeRecording {
@@ -1603,6 +1663,13 @@ unsafe impl Send for PreludeRecording {}
 impl PreludeRecording {
     /// On the sender, before its submission goes to the queue.
     fn record(self) {
+        self.record_counted(true);
+    }
+
+    /// Recorded, and counted as the sender's or the submitting thread's
+    /// ([`PRELUDES_RECORDED`]).
+    fn record_counted(self, by_sender: bool) {
+        let at = if by_sender { 2 } else { 0 };
         let recording = std::time::Instant::now();
         let PreludeRecording { allocator, list, aliasing, to_copy, syncs, uploads, barriers } = self;
         // SAFETY: as in `HostList::prelude`: not executing (its submission
@@ -1611,8 +1678,8 @@ impl PreludeRecording {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        PRELUDES_RECORDED[2].fetch_add(1, Ordering::Relaxed);
-        PRELUDES_RECORDED[3].fetch_add(recording.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        PRELUDES_RECORDED[at].fetch_add(1, Ordering::Relaxed);
+        PRELUDES_RECORDED[at + 1].fetch_add(recording.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -6700,6 +6767,9 @@ impl Host {
         // ([`prep_split`]), before anything of this goes to the queue.
         if !h.preludes.is_empty() {
             let _recording = crate::timeline::span("sending: the lists' preludes recorded");
+            if preludes_wide() {
+                record_preludes_wide(std::mem::take(&mut h.preludes), true);
+            }
             for prelude in h.preludes.drain(..) {
                 prelude.record();
             }
@@ -7234,15 +7304,20 @@ impl Host {
         // Published, with [`prep_split`]: the preludes are recorded by the
         // thread that sends.
         let mut preludes = (publish && prep_split()).then(Vec::new);
+        // Otherwise, with [`preludes_wide`]: recorded side by side here, after the lists' steps.
+        let mut wide_preludes = (preludes.is_none() && preludes_wide()).then(Vec::new);
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads, preludes.as_mut()) {
+            if let Some(prelude) = list.prelude(&uploads, preludes.as_mut().or(wide_preludes.as_mut())) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+        }
+        if let Some(wide_preludes) = wide_preludes {
+            record_preludes_wide(wide_preludes, false);
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -9658,6 +9733,14 @@ fn submit_split_line(frames: f64) {
             p[2],
             p[3] / 1e6,
             if prep_split() { "on" } else { "off" },
+        );
+    }
+    if preludes_wide() {
+        let w: [f64; 2] = std::array::from_fn(|i| PRELUDES_WIDE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "the lists' preludes side by side per frame (VICTORY_PRELUDES_WIDE): {:.1} rounds in {:.2} ms",
+            w[0],
+            w[1] / 1e6,
         );
     }
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
