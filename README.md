@@ -119,6 +119,7 @@ copy's folder or .exe>` (see *Run*).
    | Texture loading | Auto, all detail loaded (12 GB or more), detail on demand (less VRAM, can blur) |
    | Dark areas | how much of the indirect-light estimate is used (ray tracing is off) |
    | Frame rate | 30 fps (the title's own), 40, 60 (see *What frame rate will I get?*) |
+   | Pipeline wait | up to 500 ms a frame (default) or 100 ms for pipelines still compiling in play: shorter hitches, a draw can show a frame or a few late; untested (`VICTORY_PIPELINE_WAIT_MS`) |
    | Process priority, Log, further switches | as named |
    | Layer build | Release, or Diagnostics if you built `victory-diag.exe` and put it beside the launcher: F2 then saves the frame being drawn for a bug hunt |
 
@@ -543,6 +544,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_SCRATCH_WB` | on (in the code) | the lists' scratch memory is write-back memory the card reads (`0`: write-combined, as before) |
 | `VICTORY_EXACT_POOL_MB` | 256-320 | buffers for card compares kept for reuse (`0`: none) |
 | `VICTORY_LIBRARY_SAVE_BUSY_S` | `180` | how often the pipeline library may be saved while new pipelines keep coming (20: as before) |
+| `VICTORY_PIPELINE_WAIT_MS` | 500 (in the code); launcher "Pipeline wait" | the most a title frame waits, over all threads, for host pipelines still being compiled; a draw whose pipeline is not ready then is left out until it is. `100` caps the hitches of pipelines made in play (upstream #397, preset `pipe-wait-100`); not measured yet ([docs/city-drops.md](docs/city-drops.md)) |
 | `VICTORY_SETTINGS_DUMP`, `VICTORY_SETTINGS_SET` | not set | diagnostics: the title's graphics settings written to a file when they change; single fields of them set (hex `offset:value`) |
 | `VICTORY_DUMP`, `VICTORY_HANG_DUMP`, `VICTORY_DUMP_DIR` | off; 20 s; launcher: `logs\dumps` | `1`: a minidump (every thread's stack, the images' data sections, some hundred MB) on a crash, and when no frame begins for 20 s (`VICTORY_HANG_DUMP`, `0` off; at most 3 a run), before the title's own watchdog crashes on purpose; written by a second run of `victory.exe` (one in-process could hang), the newest 5 kept. `full` adds all memory (about 27 GB). Into the launcher's logs folder, else beside `crashes.log`. Dumps hold the title's data: keep them out of the repository and public issues. After ReVIctory 2260c1d |
 | `VICTORY_WC_BAR`, `VICTORY_COPY_BESIDE` | off | measured 2026-11-28 and left off: the first flickers and breaks faces, the second makes textures load late |

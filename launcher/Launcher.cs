@@ -820,6 +820,10 @@ namespace Foxhound
                     new string[] { "all", "300", "120", "used" },
                     new string[] { "All, before the game (default)", "Up to 5 minutes, the rest on later starts", "Up to 2 minutes, the rest on later starts", "Only those earlier sessions drew with" },
                     "Before the game starts, the graphics driver compiles the pipelines the title makes (about 84,000), once per version of Foxhound and of the driver; later starts skip those made already. All: the first time 25-40 minutes on an 8-core processor, then seconds. Those earlier sessions drew with go first, so a time limit makes them and leaves the rest to later starts. What is not compiled ahead is compiled when a scene first needs it, with a slow or black picture for a while. Skip on the loading screen stops it at any time, and nothing made is lost."),
+                new Opt("pipewait", "Pipeline wait", false, "500",
+                    new string[] { "500", "100" },
+                    new string[] { "Up to 500 ms a frame (default)", "Up to 100 ms a frame (shorter hitches, untested)" },
+                    "How long a frame may wait for pipelines still being compiled while playing (VICTORY_PIPELINE_WAIT_MS). 100 caps the hitches in new scenes near 100 ms; a draw whose pipeline is not ready by then is left out until it is, so something can show a frame or a few late. Matters most before the pipeline warm-up is complete (docs/city-drops.md). Not measured with the game yet."),
                 new Opt("build", "Layer build", false, "release",
                     new string[] { "release", "diag" },
                     new string[] { "Release", "Diagnostics (slower; F2 saves the frame)" },
@@ -866,6 +870,7 @@ namespace Foxhound
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_BVH_BUILDER", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
             "VICTORY_PLACED_ORDER", "VICTORY_PLACED_READS", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR", "VICTORY_BCPACK_SAMPLES",
             "VICTORY_COMMIT_GROWTH", "VICTORY_DUMP", "VICTORY_DUMP_DIR", "VICTORY_HANG_DUMP",
+            "VICTORY_PIPELINE_WAIT_MS",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -953,6 +958,7 @@ namespace Foxhound
             if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
             env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
             if (CacheDir(s).Length > 0) env["VICTORY_CACHE_DIR"] = CacheDir(s);
+            if (s.Get("pipewait", "500") == "100") env["VICTORY_PIPELINE_WAIT_MS"] = "100";
             string fps = s.Get("fps", "title");
             if (fps == "40") env["VICTORY_FRAME_INTERVAL_MS"] = "25";
             else if (fps == "60") env["VICTORY_FRAME_INTERVAL_MS"] = "16.667";
