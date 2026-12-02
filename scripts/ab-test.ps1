@@ -59,6 +59,18 @@ $presets = [ordered]@{
     # docs/placed-reads.md: fills that read a copy's destination done on the card (run 8 times or more: the
     # picture fault showed in 2 runs of 4)
     'placed-reads'  = @{ VICTORY_PLACED_READS = '1' }
+    # docs/leila-ports.md (leila): small placed copies taken as the title's own under flights (Leila 0010; run 8+ times, watch skin and dark water)
+    'placed-title'  = @{ VICTORY_PLACED_TITLE = '1' }
+    # docs/leila-ports.md: the write watch's clean check a word of 64 blocks at a time (Leila 0029)
+    'clean-words'   = @{ VICTORY_CLEAN_WORDS = '1' }
+    # docs/leila-ports.md: sweeps behind flights every 15 s while memory is not pressed (Leila 0007; compare p99 and frames over 50 ms)
+    'sweep-15s'     = @{ VICTORY_SWEEP_EVERY_MS = '15000' }
+    # docs/leila-ports.md: pipelines whose static samplers were all primed kept in the library (Leila 0006; boot, and look at the cutscene grading)
+    'library-primed' = @{ VICTORY_LIBRARY_PRIMED = '1' }
+    # docs/leila-ports.md: the indirect-light stand-ins' depth state and per-channel scrub (Leila 0023, 0024; a picture check)
+    'ambient-fixes' = @{ VICTORY_AMBIENT_DEPTH_STATE = '1'; VICTORY_AMBIENT_SCRUB = 'channel' }
+    # docs/leila-ports.md: null views one texel, pixel colours held to the HDR range (Leila 0011 c, d + 0013; retranslates; look at the sun and water)
+    'console-ranges' = @{ VICTORY_NULL_VIEW_SIZE = '1'; VICTORY_HDR_CLAMP = '1' }
     # docs/card-buffers.md: which title buffers get their copy in the card's memory (play-foxhound sets 64;
     # 0 counts as unset)
     'card-unset'    = @{ VICTORY_CARD_BUFFERS_MIN_KB = '0' }
