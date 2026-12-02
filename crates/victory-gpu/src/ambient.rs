@@ -259,8 +259,44 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// `VICTORY_AMBIENT_DEPTH_STATE=1` (off by default; after Leila patch 0023,
+/// tshadofr/Leila): the passes' depth range is volatile, and the depth the
+/// Resolve and Miss stand-ins read is put in a shader resource state before
+/// they run (`draw.rs`). The keep and mean programs (Radiance, Air) read no
+/// depth, and the table they are given there is the image's, a UAV: D3D12
+/// debug layer message 646 with a static range. The depth may still be in the
+/// depth-write state the title's draws left it in: message 538.
+pub(crate) fn depth_state() -> bool {
+    crate::asked_for!("VICTORY_AMBIENT_DEPTH_STATE")
+}
+
+/// `VICTORY_AMBIENT_SCRUB=channel` (unset: the whole vector, as before; after
+/// Leila patch 0024, tshadofr/Leila): the passes clear a NaN, infinite or
+/// negative light a channel at a time, so the indirect light keeps its good
+/// channels instead of going black when one is bad.
+fn scrub_channel() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_AMBIENT_SCRUB").is_ok_and(|v| v.trim() == "channel"))
+}
+
+/// The defines of the switches above, put ahead of [`SOURCE`].
+fn switches() -> String {
+    let mut defines = String::new();
+    if depth_state() {
+        defines.push_str("#define DEPTH_VOLATILE\n");
+    }
+    if scrub_channel() {
+        defines.push_str("#define SCRUB_CHANNEL\n");
+    }
+    defines
+}
+
 const SOURCE: &str = r#"
+#ifdef DEPTH_VOLATILE
+#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#else
 #define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#endif
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -432,9 +468,17 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+#ifdef SCRUB_CHANNEL
+    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+#else
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+#endif
     float3 was = reflected[at.xy];
+#ifdef SCRUB_CHANNEL
+    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+#else
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+#endif
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -513,9 +557,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+#ifdef SCRUB_CHANNEL
+    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+#else
     if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0)) found = 0.0;
+#endif
     float3 was = unpack(light[p]);
+#ifdef SCRUB_CHANNEL
+    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+#else
     if (any(isnan(was)) || any(isinf(was)) || any(was < 0.0)) was = 0.0;
+#endif
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
@@ -573,7 +625,7 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{}{SOURCE}", switches()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
