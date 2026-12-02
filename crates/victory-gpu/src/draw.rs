@@ -3496,16 +3496,22 @@ impl State {
         // ([`texspk_pass_ms`]).
         let frame_pass = !required && !baking && sync.is_none();
         let vram_budget = memory.map(|[budget, ..]| budget);
+        // The first seconds of a backlog of fresh slots: a frame's runs get
+        // `VICTORY_TEXTURE_BURST_MS` at least ([`burst`]).
+        let burst_now = if frame_pass { burst(crate::host::now_ms()) } else { None };
+        let span = burst_now.map_or(span, |ms| span.max(std::time::Duration::from_millis(ms)));
         let span = match texspk_pass_ms() {
             Some(cap) if frame_pass => {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
                 let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                let cap = burst_now.map_or(cap, |ms| cap.max(ms));
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
         };
+        burst_line();
         let began = std::time::Instant::now();
         HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
         // The frame's pass, the early one, or the one before a bake.
@@ -6491,6 +6497,107 @@ fn texspk_cap_ms(
     scaled.min(1000)
 }
 
+/// The milliseconds a frame's runs of the pass over textures picked by index
+/// get at least in the first seconds after a scene change
+/// (`VICTORY_TEXTURE_BURST_MS=<n>`, 1 to 1000; unset or 0: off, the default),
+/// for at most `VICTORY_TEXTURE_BURST_S` seconds (default 3, 1 to 60). A
+/// scene change is a backlog of [`BURST_SLOTS`] fresh slots due (never
+/// looked at); the burst ends when the backlog falls under it, or at its
+/// seconds, and the next starts with the next backlog. Unlike the catch-up
+/// (`VICTORY_TEXTURE_CATCHUP`, off in the launcher) it counts fresh slots
+/// alone, not the looks again, it is not held back by host memory pressure
+/// (the pass's bytes never stopped it: 0 of 11,358 passes that stopped in
+/// the 2026-12-02 sessions stopped at their bytes), and it lasts seconds.
+/// Why: on an RTX 4070 with the launcher's 8 ms a frame, in every stretch
+/// where a scene streamed in, most passes stopped at their time (100-230 in
+/// five seconds) and textures were served for the first time 6-9 frames
+/// after they were due on average, 45 at most. The pass runs on a thread
+/// the frame waits for: a burst costs frame time while it lasts.
+fn burst_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BURST_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms.min(1000))
+    })
+}
+
+/// [`burst_ms`]'s longest burst, in milliseconds.
+fn burst_most_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BURST_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3).clamp(1, 60)
+    }) * 1000
+}
+
+/// The fresh slots due that make a backlog ([`burst_ms`]).
+const BURST_SLOTS: u64 = 256;
+
+/// When the burst under way began (ms, [`crate::host::now_ms`]; 0: none).
+static BURST_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start: bursts begun, runs of the pass given a burst's time.
+static BURST_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A burst's state after a pass's take: from `since` (0: none), at `now`,
+/// with `fresh` fresh slots due, bursts of at most `most` ms. Returns the
+/// new `since`, and whether this run is in a burst.
+fn burst_step(since: u64, now: u64, fresh: u64, most: u64) -> (u64, bool) {
+    if fresh < BURST_SLOTS {
+        return (0, false);
+    }
+    let since = if since == 0 { now.max(1) } else { since };
+    (since, now.saturating_sub(since) < most)
+}
+
+/// The burst's milliseconds for this run of the pass, if it is in one
+/// ([`burst_ms`]).
+fn burst(now: u64) -> Option<u64> {
+    let ms = burst_ms()?;
+    let fresh = crate::descriptor::host::FRESH_DUE.load(Ordering::Relaxed);
+    let was = BURST_SINCE.load(Ordering::Relaxed);
+    let (since, on) = burst_step(was, now, fresh, burst_most_ms());
+    if since != was {
+        BURST_SINCE.store(since, Ordering::Relaxed);
+        if was == 0 {
+            BURST_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    on.then(|| {
+        BURST_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        ms
+    })
+}
+
+/// Every five seconds, when anything changed: the takes of the slots due
+/// whose cut at 4,096 left fresh slots out (`descriptor::host::DUE_CUT`, in
+/// every build), and the bursts ([`burst_ms`]).
+fn burst_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 5000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let [cuts, left_out, most] = crate::descriptor::host::DUE_CUT.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let [bursts, runs] = BURST_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let same = [SAID[0].swap(cuts, Ordering::Relaxed) == cuts, SAID[1].swap(runs, Ordering::Relaxed) == runs];
+    if same == [true, true] {
+        return;
+    }
+    tracing::info!(
+        "textures picked by index, since the start: {cuts} takes of the slots due cut fresh slots out, {left_out} fresh slots \
+         left for a later pass in all, {most} fresh slots due at most at once (VICTORY_LOOKS_LAST={}); {bursts} bursts after a \
+         scene change, {runs} runs of the pass given {} ms (VICTORY_TEXTURE_BURST_MS, up to {} s)",
+        u8::from(crate::descriptor::host::looks_last()),
+        burst_ms().unwrap_or(0),
+        burst_most_ms() / 1000
+    );
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -6520,6 +6627,20 @@ mod tests {
         assert_eq!(pass_span_left(ms(16), 8, 5_000_000), ms(3));
         // Spent: nothing (the run stops at its first slot).
         assert_eq!(pass_span_left(ms(16), 8, 9_000_000), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_burst_begins_with_a_backlog_and_ends_with_it_or_its_time() {
+        use super::{BURST_SLOTS, burst_step};
+        // No backlog: none.
+        assert_eq!(burst_step(0, 1000, BURST_SLOTS - 1, 3000), (0, false));
+        // A backlog begins one, which lasts its time.
+        assert_eq!(burst_step(0, 1000, BURST_SLOTS, 3000), (1000, true));
+        assert_eq!(burst_step(1000, 3999, 5000, 3000), (1000, true));
+        assert_eq!(burst_step(1000, 4000, 5000, 3000), (1000, false));
+        // The backlog gone, the next one begins anew.
+        assert_eq!(burst_step(1000, 5000, 10, 3000), (0, false));
+        assert_eq!(burst_step(0, 6000, 300, 3000), (6000, true));
     }
 
     #[test]

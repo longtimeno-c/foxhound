@@ -1,0 +1,210 @@
+# Textures blurry after a scene change (2026-12-02)
+
+On the RTX 4070 12 GB / Ryzen 7 5700X3D / 32 GB PC (game on a SATA SSD, page file on a hard disk), every new
+scene first shows coarse textures, which then sharpen. All 88,576 pipelines were compiled before the launch
+(`prepare.log`), so pipelines are not the cause. This note follows a texture's detail from the title asking for
+it to the picture. It uses two logs: the run of 06:13:42 (the world from 06:17:50, DLSS Performance) and the run
+of 02:01:37 (12 minutes of play). Both used the launcher's switches.
+
+In short: **the layer's own queue adds about 2 frames on average, and up to 45 frames (about 2 s) while a scene
+streams in.** Most of that comes from two limits in the pass over textures picked by index. Both are addressed
+below by switches. The title's own streaming (DirectStorage reads and BCPack unpacking) could not be timed from
+these logs: its summary line was at debug level. It is now an info line, so the next run gives those numbers.
+
+## The path a texture's detail takes
+
+1. **The title streams the texture in.** It asks DirectStorage for the higher mip levels. Our workers
+   (`victory-hle` `dstorage.rs`, 16 threads below normal priority) read the file and unpack BCPack or zlib into
+   the title's physical pages, then write the status entry the title polls once a frame. The title then writes a
+   new view, or the runtime reports pages mapped or written under an existing view.
+2. **Our queue makes the slot due** (`descriptor/host.rs` `TextureQueue`).
+3. **The pass over textures picked by index** (`draw.rs` `heap_textures`) takes up to 4,096 due slots, uploads
+   the new ones (to the copy queue ahead, `VICTORY_UPLOAD_AHEAD`) and looks again at old ones. It stops at its
+   time.
+4. **The slot shows the new texture** once its upload has run (`VICTORY_SHOW_AFTER`).
+
+## What the logs show, step by step
+
+### Steps 3-4: our queue and pass
+
+| | 06:13 run (world 2.5 min) | 02:01 run (world 11 min) |
+|---|---|---|
+| textures served for the first time | 378,351 | 1,420,733 |
+| frames after they were due, mean / most | 2.2 / 45 | 1.9 / 46 |
+| textures in 5-second windows averaging 3 frames late or more | 106,557 (28 %) | 258,157 (18 %) |
+| "the oldest not uploaded yet written N frames ago", p50 / p90 / most | 0 / 9 / 363 | 1 / 10 / 11,017 (one stale slot) |
+| passes stopped at their time / at their bytes | 2,463 / 0 | 8,895 / 1 |
+| slots held back for room | 0 | 0 |
+| pass time, frame + early runs, per 5 s | 0.99 s | 0.86 s |
+| of the slots the pass took: looks again that found the texture unchanged | 37 % | 41 % |
+| uploads ahead of the lists: from asking to there | 0.4-1.9 ms | |
+| slots shown after their upload: frames after asking | 0.35-0.82 (3 at most) | |
+
+When a scene streams in, the pass hits its time limit almost every frame. The launcher sets
+`VICTORY_TEXSPK_PASS_MS=8`, so a frame's runs share 8 ms. In those stretches the 5-second lines show 100-230
+passes stopped at their time, and the first-served lateness climbs from under 1 frame to 6-9 frames on average
+(06:18:48-06:19:20: 6.6, 3.6, 3.6, 8.6, 6.3, 5.5, 6.1; at most 45). The upload itself is quick (under 2 ms), and so
+is showing the slot afterwards (under 1 frame).
+
+**The cut at 4,096 slots works against `VICTORY_FRESH_FIRST`.** `Due::ordered` puts every slot looked at before
+ahead of the fresh ones, then cuts the list. After a scene change the queue held 5,082-8,784 slots due at once
+(06:18:59, 06:19:04, 06:19:14; 02:06:24, 02:10:45, 02:11:28-02:11:49, 02:15:35), next to 4,000-17,000 looks
+again waiting. A take could then be all looks again with no fresh slot in it. The pass spent its 8 ms on 48 KiB
+fingerprints of unchanged textures, and `VICTORY_FRESH_FIRST`, which only reorders within the cut, did nothing.
+The queue line's "oldest not uploaded yet" reached 363 frames (06:19:04, about 17 s at 21 fps) during such a
+stretch.
+
+### "Prefetch limited by host memory pressure"
+
+The layer declared host memory pressure at 06:19:02 (2,983 MB of RAM free) and stayed under it to the end of
+the run. The 02:01 run was under pressure from 02:06:01 to 02:13:31 and again from 02:15:13. The rule is 3 GB of
+RAM free or less (`residency::next_pressure`); commit was not short (8.9-17 GB left). Pressure:
+
+- caps the pass's bytes at 64 MB a frame (`residency::prefetch_limit`). This **never bound**: 0 and 1 passes
+  stopped at their bytes, against 20-46 MB a frame actually uploaded;
+- keeps the frame's time cap from growing (`texspk_cap_ms`). On a 12 GB card it would not grow anyway, and the
+  catch-up is off (`VICTORY_TEXTURE_CATCHUP=0`);
+- keeps only one spare staging block.
+
+So throttling under pressure is not what delays textures. The low RAM itself may be: 20 GB of the process was in
+memory and the page file is on a hard disk. The third session's samples show 0.5-1.5 GB of RAM available for
+minutes (`sessions\20261202-third-play\samples.csv`).
+
+### "A texture already on the card brought up to date although no room"
+
+There were 13,000 such updates in the 06:13 run and 279,000 in the 02:01 run. This line is not a delay. With
+`VICTORY_REUPLOAD_WHEN_FULL` on (the default), a texture that already has its host copy is still updated while
+the card is past its line. The card had no room in 2 of 75 ten-second windows (06:18:18-06:18:28) and in 31 of
+177 (02:01 run). In those windows new textures went to the PC's memory (10,000, 1 GB), where they show at full
+detail but are sampled over the bus. "Held back for room" was 0 in every line.
+
+### The launcher's "Texture loading" setting
+
+It applies. "Auto (all detail)" passes `VICTORY_LEVELS_ON_DEMAND=0`, and the log's switch line shows it. With
+that, every level a view shows is uploaded (`VICTORY_HELD_LEVELS` whole). "Detail on demand" would make the
+picture blurrier, not sharper.
+
+### Steps 1-2: the title's own streaming
+
+This part is not in the logs. The DirectStorage summary (requests, MB/s, busy workers, BCPack MB and
+worker-seconds, reads waiting) was a `debug!` line, and the launcher logs at `info`. What the logs do show:
+
+- **BCPack.** About 200 million BCPack block references a minute while the world streams (06:19:45:
+  94 M + 107 M). At 16 bytes a block that is about 50 MB/s of unpacked texture. ReVIctory measured one thread
+  at 141-244 MB/s, so that is about a third of one worker.
+- **The disk.** It is not the limit. E: (the SATA SSD) read 0-100 MB/s, mostly under 10 MB/s, in the third
+  session's samples.
+- **The CPU.** It is busy: 10-11 of the 16 threads in the third session. The workers run below normal priority,
+  so a read waits for a free core.
+- **Frame rate.** The title polls its status entries once a frame. In the stretches that stream it ran at 10-22
+  fps, which slows its streaming to a third or two thirds of the console's pace.
+- **Settings in this run.** It did not use the io port's switches (`VICTORY_DSTORAGE_ORDER=oldest`,
+  `VICTORY_DSTORAGE_WAKE=one`, `VICTORY_BCPACK_SIMD=1`, docs/revictory-ports.md). launcher.ini gained them at
+  06:19:53, after the launch.
+
+**New, in every build:** the dstorage summary is now an `info` line every 10 s while reads complete. It gives
+requests, MB/s, busy and reading workers, BCPack MB and worker share, reads waiting, and two new figures:
+`queued_ms` (from the title's submit to a worker starting the read, mean and most) and `done_ms` (to the read's
+end). If `queued_ms` runs to tens of milliseconds while a scene loads, the workers' priority or count is the next
+thing to try (`VICTORY_DSTORAGE_PRIORITY=0`, which already exists). If both stay small, the wait is the title's
+own pacing, which the layer cannot change.
+
+## Flicker while detail arrives (session 5, 06:23:16)
+
+In session 5 the user saw a lot of texture flicker as things loaded in. That run had
+`VICTORY_TITLE_SUBMIT_MERGE` and `VICTORY_WINDOW_TAILS` removed and the io port's streaming switches added. The log
+was checked against each suspect:
+
+- **`VICTORY_SHOW_AFTER` / `VICTORY_SHOW_NEW_LATER`: the neutral stand-in.** A slot written with a new texture
+  shows a 1x1 gray texture until the new texture's upload has run. The one exception is when the old texture can
+  be kept (`VICTORY_KEEP_SHOWN`, default 1: the same kind placed elsewhere, or the same texture in another size).
+  It happened **235,158 times** in session 5's two minutes of world, for 1.06 frames on average and 3 at most
+  (06:13 run: 199,385). The "written with another" line gives the kinds of rewrite. Of the slots that showed a
+  texture, 514,620 were rewritten with a view of another dimension, 8,845 with another texture of the same
+  dimension (`Kin::Other`, kept only at `VICTORY_KEEP_SHOWN=2`), and 56,535 kept what they showed. A texture
+  that turns gray for a frame and back is flicker. **This is the likeliest cause.** The line does not yet say
+  how many stand-ins replaced a texture the slot was showing rather than an empty slot. The SHOW_AFTER line now
+  adds that, and how many of those `VICTORY_KEEP_SHOWN=2` would have kept.
+- **`VICTORY_TEXTURE_NO_WAIT=1`.** Its risk is an upload filled from pages that are not all there. Its line
+  shows 6.7 reads a frame through the kernel and **0.0** left for the next refresh or filled from part of the
+  pages. Every such read had all its pages, so it is not the flicker.
+- **`VICTORY_FRESH_FIRST=1`.** It only reorders the slots within a pass. Nothing is shown before its upload, so
+  it cannot flicker. It delays the looks again, so a texture the title changes after its upload changes later.
+  That is a one-time pop, not a flicker.
+- **Slots made stale by a newer view of the same memory.** 54,000 in the 06:13 run. They are correct: the
+  memory now holds another texture.
+
+Preset `keep-shown-2` (`VICTORY_KEEP_SHOWN=2`, an existing switch) keeps showing the old texture of the same
+dimension instead of gray until the new one is uploaded. Read the new counts first. If most stand-ins replace a
+texture shown and the same-dimension share is large, it removes most of the flicker. If they replace views of
+another dimension, keeping is not safe (a shader would read the wrong kind of view), and the remaining fix is a
+stand-in per dimension, not gray.
+
+## What the title is told of its memory
+
+`XMemGetWorkingSetStatistics` tells the title the whole process's commit as its own use. The title asked once
+in each of the three runs, 10 s after the start (9.1-9.2 GB against a limit of 13.8 GB, so under it). The line
+was printed only at the 1st and every 1,024th asking, so up to 1,023 later askings would not show. If the title
+asks again in play, it is told 21-27 GB against 13.8 GB, which a streaming budget would read as far over the
+limit. Two changes:
+
+- The line is now printed at the 1st, 2nd, 4th, 8th and so on asking, so a run shows whether the title asks in
+  play.
+- `VICTORY_WORKING_SET=title` (off) tells the title its own memory: what its `XMemVirtualAlloc` allocations
+  commit, its physical pages, and `XMemAllocDefault`'s heap (the books the RAM line already keeps). Preset
+  `ws-title`.
+
+Turn it on only if the line shows the title asking in play: an asking at boot alone cannot hold detail back.
+
+## The switches (all off by default)
+
+| Switch | What | Expected |
+|---|---|---|
+| `VICTORY_LOOKS_LAST=1` | `Due::ordered` keeps the slots looked at for their memory first, then the fresh slots, then the looks again at whole uploads, and cuts after that. Before, every look again went ahead of the fresh slots | No pass without fresh slots while a backlog lasts. The queue line's "oldest not uploaded yet" and the first-served frames fall in scene changes. Cost: a look again waits longer, so a texture the title changes after its upload with nothing to tell of it (43 in the 06:13 run) is found later |
+| `VICTORY_WORKING_SET=title` | The title is told its own heaps and pages as its memory use, not the process's commit | Only matters if the title asks in play (see above) |
+| `VICTORY_TEXTURE_BURST_MS=<ms>` (`VICTORY_TEXTURE_BURST_S`, default 3) | While 256 or more fresh slots are due, a frame's runs of the pass get at least `<ms>`, for at most the burst's seconds. Then they go back to `VICTORY_TEXSPK_PASS_MS` until the backlog clears and a new one starts. Host memory pressure does not stop it; the bytes cap stays | New textures sharp a few frames sooner. Frame time grows by up to `<ms> - 8` in those seconds: with 24, up to 16 ms a frame for 3 s per scene change |
+
+A new line every 5 s, in every build, when anything changed: "textures picked by index, since the start: N takes
+of the slots due cut fresh slots out, M fresh slots left for a later pass in all, K fresh slots due at most at
+once (VICTORY_LOOKS_LAST=…); B bursts after a scene change, R runs of the pass given … ms". In a base run it shows
+how often the cut starves fresh slots. With `looks-last` it should stay near 0 while the queue has fewer than
+4,096 fresh slots due.
+
+Not built:
+
+- **A bigger byte budget.** Bytes never stopped a pass.
+- **Less throttling under pressure.** The throttle never bound.
+- **Turning the catch-up on.** It triples each run's 16 ms to 48 ms and the frame's cap to 24 ms for as long as
+  1,024 slots are due, looks again included, with no end. On this title that would be most of every streaming
+  stretch. The burst counts fresh slots only and ends after its seconds.
+- **Textures in view first.** The layer cannot tell which slots the shaders sample. Slots read through tables are
+  already taken out as their draws upload them.
+
+## Presets (scripts/ab-test.ps1)
+
+| Preset | Switches |
+|---|---|
+| `looks-last` | `VICTORY_LOOKS_LAST=1` |
+| `tex-burst` | `VICTORY_TEXTURE_BURST_MS=24` |
+| `popin` | both, plus `VICTORY_DSTORAGE_ORDER=oldest`, `VICTORY_DSTORAGE_WAKE=one`, `VICTORY_BCPACK_SIMD=1` |
+| `keep-shown-2` | `VICTORY_KEEP_SHOWN=2` (flicker: the old texture instead of gray while the new one uploads) |
+| `ws-title` | `VICTORY_WORKING_SET=title` |
+
+Measure on a route that changes scene several times: a drive into a new area, a cutscene cut, a fast travel. Run
+A-B-B-A. Compare:
+
+- the queue line's "oldest not uploaded yet written N frames ago" and the "served for the first time" frames;
+- the new cut-and-burst line;
+- the dstorage line's `queued_ms` and `done_ms`;
+- for `tex-burst`, frames over 50 ms per minute, not the median.
+
+## Recommended launcher settings
+
+- **Texture loading:** "Auto (all detail)". It applies, and on-demand would be blurrier.
+- **Further switches:** keep `VICTORY_DSTORAGE_ORDER=oldest`, `VICTORY_DSTORAGE_WAKE=one` and
+  `VICTORY_BCPACK_SIMD=1` (now in launcher.ini). Once `looks-last` has been looked at, add `VICTORY_LOOKS_LAST=1`;
+  it costs no frame time. Add `VICTORY_TEXTURE_BURST_MS=24` only if the slower frames for 3 s after a scene change
+  are acceptable.
+- **RAM:** close other programs while playing. Both runs fell to 3 GB of RAM free or less within a minute of the
+  world loading, with the page file on a hard disk.
+- **DLSS Performance:** keep it. The card had room in 73 of 75 windows of the 06:13 run.

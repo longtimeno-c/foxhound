@@ -907,6 +907,11 @@ fn work(scheduler: &'static Scheduler) {
     }
 }
 
+/// Since the last summary ([`Lanes::count`]): nanoseconds from the title's
+/// submit of a read to a worker's start of it, in all and the most, and to
+/// its end, in all and the most.
+static WAITED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// BCPack block references summed up over about a minute.
 static REFERENCES: Mutex<([u64; 3], Option<std::time::Instant>)> = Mutex::new(([0; 3], None));
 
@@ -936,8 +941,19 @@ fn log_references(now: std::time::Instant) {
 }
 
 impl Lanes {
-    /// Counts a finished request; every 5 s a debug line sums them up.
+    /// Counts a finished request; every 10 s an info line sums them up (in
+    /// every build: what the title's own streaming takes, beside the
+    /// layer's texture lines; docs/texture-popin.md).
     fn count(&mut self, job: &Job, started: std::time::Instant) {
+        // From the title's submit to a worker's start, and to the end.
+        if let Some(submitted) = job.note.submitted {
+            let queued = started.saturating_duration_since(submitted).as_nanos() as u64;
+            let all = submitted.elapsed().as_nanos() as u64;
+            WAITED[0].fetch_add(queued, Ordering::Relaxed);
+            WAITED[1].fetch_max(queued, Ordering::Relaxed);
+            WAITED[2].fetch_add(all, Ordering::Relaxed);
+            WAITED[3].fetch_max(all, Ordering::Relaxed);
+        }
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
@@ -948,11 +964,18 @@ impl Lanes {
         }
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
-        if elapsed.as_secs() >= 5 {
+        if elapsed.as_secs() >= 10 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            let [queued, queued_most, all, all_most] = WAITED.each_ref().map(|w| w.swap(0, Ordering::Relaxed));
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let per = |ns: u64| ms(ns) / (*requests).max(1) as f64;
+            tracing::info!(
                 requests = *requests,
+                queued_ms = format_args!("{:.1}", per(queued)),
+                queued_most_ms = format_args!("{:.0}", ms(queued_most)),
+                done_ms = format_args!("{:.1}", per(all)),
+                done_most_ms = format_args!("{:.0}", ms(all_most)),
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
@@ -1252,9 +1275,8 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
-            self.submitted = Some(std::time::Instant::now());
-        }
+        // (Always: the summary's waits, [`Lanes::count`].)
+        self.submitted = Some(std::time::Instant::now());
         if trace() > 0 {
             self.at_submit = list_hash(request);
         }

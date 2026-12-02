@@ -397,6 +397,27 @@ fn begun_before(view: &View) -> Option<u64> {
 /// more when their time came.
 static LATE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the start: slots given the neutral texture while their new
+/// texture's upload runs ([`show_after`], [`show_new_later`]) in place of a
+/// texture they showed (not null), and of those, the ones whose new view is
+/// of the same dimension ([`Kin::Other`], kept with `VICTORY_KEEP_SHOWN=2`).
+/// Each is a texture that turns gray for a frame or so and back: flicker
+/// while a scene streams in (docs/texture-popin.md).
+static NEUTRAL_OVER: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts in [`NEUTRAL_OVER`] a slot that showed `shown` (the view `old`)
+/// and is given the neutral texture until `new` shows.
+fn note_neutral_over(shown: u64, old: Option<&View>, new: &View) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(old) = old.filter(|_| shown != 0) else {
+        return;
+    };
+    NEUTRAL_OVER[0].fetch_add(1, Relaxed);
+    if matches!(kin(old, new), Kin::Other) {
+        NEUTRAL_OVER[1].fetch_add(1, Relaxed);
+    }
+}
+
 /// What a texture slot showed before its last write: its record (0: null or
 /// the neutral texture), when (ms), and the submissions begun and finished.
 #[cfg(feature = "diagnostics")]
@@ -1471,10 +1492,35 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        self.ordered_with(max, looks_last())
+    }
+
+    /// [`Due::ordered`]; with `looks_last` ([`looks_last`]) the looks again
+    /// at slots uploaded whole come after the fresh slots, in the cut as in
+    /// the order. Counts in [`DUE_CUT`] the fresh slots a cut leaves out.
+    fn ordered_with(self, max: usize, looks_last: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
         let Due { mut again, mut fresh, checked } = self;
+        // The looks again at textures uploaded whole (those with a record),
+        // set aside to follow the fresh slots.
+        let mut whole: Vec<(u32, u64, u32)> = Vec::new();
+        if looks_last {
+            (again, whole) = again.into_iter().partition(|e| e.2 == NO_CHECKED);
+        }
+        let left_out = fresh.len().saturating_sub(max.saturating_sub(again.len().min(max)));
+        if left_out > 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            DUE_CUT[0].fetch_add(1, Relaxed);
+            DUE_CUT[1].fetch_add(left_out as u64, Relaxed);
+            DUE_CUT[2].fetch_max(fresh.len() as u64, Relaxed);
+        }
+        if whole.len() > max {
+            whole.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
+            whole.truncate(max);
+        }
+        whole.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
         // By the number of the write, counted over the run.
         if again.len() > max {
             again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
@@ -1524,9 +1570,43 @@ impl Due {
             }
         }
         known.resize(order.len(), None);
+        for &(index, write, checked_pos) in &whole {
+            if order.len() >= max {
+                break;
+            }
+            order.push((index, write));
+            known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+        }
         (order, known)
     }
 }
+
+/// Whether the slots due are cut to the pass's 4,096 with the looks again at
+/// textures uploaded whole last (`VICTORY_LOOKS_LAST=1`; off by default).
+/// [`Due::ordered`] puts every slot looked at before ahead of the fresh ones
+/// and cuts after: on a scene change more than 4,096 of the looks again were
+/// due at once (5,082-8,784 slots due in the 2026-12-02 sessions on an RTX
+/// 4070, of which 9,000-17,000 in the queue were looks again), and then a
+/// pass held no fresh slot at all and stopped at its time on looks that
+/// found the textures unchanged (`VICTORY_FRESH_FIRST` reorders only within
+/// the cut). With the switch the slots looked at for their memory (not
+/// there, or there in part) still come first, then the fresh ones, then the
+/// looks again at whole uploads, newest write first as before. A look again
+/// waits longer for it: a texture the title changes after its upload with
+/// nothing to tell of it is found later (43 such in a session).
+pub(crate) fn looks_last() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKS_LAST").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: takes of the slots due whose cut left fresh slots out,
+/// the fresh slots left out in all, and the most fresh slots due at one take
+/// ([`Due::ordered`], in every build).
+pub(crate) static DUE_CUT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The fresh slots (never looked at) due at the last take of the slots due
+/// ([`HostHeap::texture_slots_due_known`]), before the cut.
+pub(crate) static FRESH_DUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl TextureQueue {
     /// Position of `index` in `self.entries` if it is still the write the pass
@@ -2690,6 +2770,7 @@ impl HostHeap {
         self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
         self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
         self.due_hints[2].store(next_hint(due.checked.len()), Ordering::Relaxed);
+        FRESH_DUE.store(due.fresh.len() as u64, Ordering::Relaxed);
         let (order, known) = due.ordered(max);
         (order, known, census)
     }
@@ -3200,11 +3281,12 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
+            let kept = old.as_ref().is_some_and(|old| match kin(old, &view) {
                 Kin::Same => true,
                 kin => kin.kept(keep_shown()),
             });
             if shown == 0 || !kept {
+                note_neutral_over(shown, old.as_ref(), &view);
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
@@ -3468,10 +3550,13 @@ impl HostHeap {
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
                     if n == 1 || n.is_multiple_of(5000) {
                         tracing::info!(
-                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then",
+                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then; the neutral texture in place of a texture shown {} times, {} of them for one of the same dimension (VICTORY_KEEP_SHOWN={} keeps those at 2)",
                             all as f64 / n as f64,
                             LATE[3].load(Relaxed),
-                            LATE[4].load(Relaxed)
+                            LATE[4].load(Relaxed),
+                            NEUTRAL_OVER[0].load(Relaxed),
+                            NEUTRAL_OVER[1].load(Relaxed),
+                            keep_shown()
                         );
                     }
                 } else {
@@ -4620,11 +4705,12 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
+                let kept = old.as_ref().is_some_and(|old| match kin(old, &view) {
                     Kin::Same => true,
                     kin => kin.kept(keep_shown()),
                 });
                 if shown == 0 || !kept {
+                    note_neutral_over(shown, old.as_ref(), &view);
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
@@ -7485,6 +7571,29 @@ mod tests {
         assert!(!q.take_out(20));
         assert!(q.entries.is_empty());
         check_invariants(&q);
+    }
+
+    /// With `VICTORY_LOOKS_LAST` the cut keeps the slots looked at for their
+    /// memory and the fresh ones ahead of the looks again at whole uploads.
+    #[test]
+    fn looks_again_at_whole_uploads_go_last_in_the_cut() {
+        let print: Checked = (0x1000, 4096, 7, 1, 1);
+        let due = || Due {
+            // Two looks again at whole uploads (records 0 and 1), one slot
+            // looked at for its memory (no record).
+            again: vec![(1, 50, 0), (2, 40, NO_CHECKED), (3, 60, 1)],
+            fresh: vec![(10, 10), (11, 30), (12, 20)],
+            checked: vec![print, print],
+        };
+        let (order, known) = due().ordered_with(4, true);
+        assert_eq!(order, [(2, 40), (11, 30), (10, 10), (12, 20)]);
+        assert_eq!(known, [None, None, None, None]);
+        let (order, known) = due().ordered_with(6, true);
+        assert_eq!(order[4..], [(3, 60), (1, 50)]);
+        assert_eq!(known[4..], [Some(print), Some(print)]);
+        // As before without it: every slot looked at before first.
+        let (order, _) = due().ordered_with(4, false);
+        assert_eq!(order, [(3, 60), (1, 50), (2, 40), (11, 30)]);
     }
 
     /// `Due::ordered` truncation matches a naive full-sort reference across

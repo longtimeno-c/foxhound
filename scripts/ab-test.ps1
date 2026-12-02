@@ -139,6 +139,16 @@ $presets = [ordered]@{
     'pipe-wait-100' = @{ VICTORY_PIPELINE_WAIT_MS = '100' }
     # docs/city-drops.md: the submitting thread's parts that grow with a city's draws (write-watch asks, refreshes, card steps)
     'city-cpu'      = @{ VICTORY_ASK_NEAR = '1'; VICTORY_FOUND_WIDE = '1'; VICTORY_WIDE_LATCH = '1'; VICTORY_COPY_OUTSIDE_LOCK = '1'; VICTORY_PLAN_AHEAD = '1'; VICTORY_CARD_REC = '1' }
+    # docs/texture-popin.md: looks again at whole uploads after the fresh slots in the queue's cut of 4,096
+    'looks-last'    = @{ VICTORY_LOOKS_LAST = '1' }
+    # docs/texture-popin.md: 24 ms a frame for the texture pass in the first 3 s of a scene's backlog (costs frame time then)
+    'tex-burst'     = @{ VICTORY_TEXTURE_BURST_MS = '24' }
+    # docs/texture-popin.md: both, plus the title's streaming switches (DirectStorage order and wake, AVX2 BCPack)
+    'popin'         = @{ VICTORY_LOOKS_LAST = '1'; VICTORY_TEXTURE_BURST_MS = '24'; VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_WAKE = 'one'; VICTORY_BCPACK_SIMD = '1' }
+    # docs/texture-popin.md: a slot keeps its old texture of the same dimension, not gray, while the new one uploads (flicker)
+    'keep-shown-2'  = @{ VICTORY_KEEP_SHOWN = '2' }
+    # docs/texture-popin.md: the title told its own heaps as its memory use, not the process's commit
+    'ws-title'      = @{ VICTORY_WORKING_SET = 'title' }
     # docs/cpu3.md: a submission's write-watch asking made on 4 threads, a run of pages to each
     'ask-wide'      = @{ VICTORY_ASK_WIDE = '4' }
 }

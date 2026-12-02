@@ -2792,14 +2792,21 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let used = if working_set_title() {
+        let [_, _, committed, pages, default_heap] = title_memory();
+        (committed + pages + default_heap) as usize
+    } else {
+        counters.PagefileUsage
+    };
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
+    // What the title is told, logged at the first asking, the 2nd, 4th,
+    // 8th and so on, and at every 1,024th: "used" is all the process has
+    // committed (`VICTORY_WORKING_SET=title`: the title's own), the layer's own
     // memory and the card's included (27 GB in run 60's gameplay against a
     // limit of 13.5 GB). A title that budgets its streaming from these two
     // figures believes it is far over its limit.
@@ -2808,10 +2815,12 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    if (asked + 1).is_power_of_two() || asked.is_multiple_of(1024) {
         tracing::info!(
             asked = asked + 1,
             which = _which,
+            title_own = working_set_title(),
+            process_mb = counters.PagefileUsage >> 20,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
             "the title asks how much memory it uses"
@@ -2915,7 +2924,23 @@ fn commit_books() -> bool {
 /// host memory line (`VICTORY_RAM_LINE=1`), which asks [`title_memory`]
 /// once a minute. Either is read before the title runs.
 fn books_kept() -> bool {
-    commit_books() || victory_gpu::ram_line_on()
+    commit_books() || victory_gpu::ram_line_on() || working_set_title()
+}
+
+/// Whether [`XMemGetWorkingSetStatistics`] tells the title its own memory as
+/// what it uses (`VICTORY_WORKING_SET=title`; off by default): the bytes
+/// committed in its `XMemVirtualAlloc` allocations, its physical pages
+/// committed, and `XMemAllocDefault`'s heap ([`title_memory`]). Without it
+/// the title is told all our process has committed, the layer's own memory
+/// and the card's copies included: 9.1 GB against a limit of 13.8 GB at the
+/// title's first asking (2026-12-02, three runs), 21-27 GB once the world
+/// streams. A title that budgets its streaming from it believes it is far
+/// over its limit and may hold texture detail back. The title's first
+/// asking comes 10 s after the start; whether it asks again in play is what
+/// the line below says (docs/texture-popin.md).
+fn working_set_title() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WORKING_SET").is_ok_and(|v| v.trim() == "title"))
 }
 
 /// Bytes of the title's physical pages committed now: a page counts from
