@@ -13,6 +13,8 @@
 
 /// The startup intro movie skipped (`VICTORY_SKIP_INTRO`).
 pub mod bink;
+/// The chapter library and its swap into a profile's saves (`VICTORY_CHAPTERS`).
+pub mod chapters;
 mod host;
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]

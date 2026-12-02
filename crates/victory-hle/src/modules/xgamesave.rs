@@ -488,6 +488,12 @@ pub(crate) fn listed() -> Option<(PathBuf, Vec<Listed>)> {
 }
 
 fn listed_in(root: &Path) -> Vec<Listed> {
+    listed_dirs(root).into_iter().map(|(_, listed)| listed).collect()
+}
+
+/// The containers in `root` with their folders, newest first: the Esc panel's
+/// list, and the chapter library and its copies (`crate::chapters`). Only reads.
+pub(crate) fn listed_dirs(root: &Path) -> Vec<(PathBuf, Listed)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
@@ -496,20 +502,37 @@ fn listed_in(root: &Path) -> Vec<Listed> {
         }
         if file.contains('~') {
             if let Some(listed) = listed_versioned(&entry.path()) {
-                out.push(listed);
+                out.push((entry.path(), listed));
             }
         } else if let Some(name) = decode(&file) {
             let header = std::fs::read(entry.path().join(file_name("Save Game Header")));
-            out.push(Listed {
-                title: header.ok().and_then(|b| header_title(&b)).unwrap_or_else(|| name.clone()),
-                name,
-                written: entry.metadata().and_then(|m| m.modified()).ok(),
-                copied_in: true,
-            });
+            out.push((
+                entry.path(),
+                Listed {
+                    title: header.ok().and_then(|b| header_title(&b)).unwrap_or_else(|| name.clone()),
+                    name,
+                    written: entry.metadata().and_then(|m| m.modified()).ok(),
+                    copied_in: true,
+                },
+            ));
         }
     }
-    out.sort_by(|a, b| b.written.cmp(&a.written).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|(_, a), (_, b)| b.written.cmp(&a.written).then_with(|| a.name.cmp(&b.name)));
     out
+}
+
+/// A made-up container for tests elsewhere (`crate::chapters`): version 1 of
+/// `name` in `root`, its data blob `data` and a header blob that names it
+/// `title`. Our own bytes, nothing of a real save.
+#[cfg(test)]
+pub(crate) fn fake_container(root: &Path, name: &str, title: &str, data: &[u8]) -> PathBuf {
+    let mut head = vec![6, 0, 0, 0, 1, 2, 3, 4];
+    head.extend(title.encode_utf16().flat_map(u16::to_le_bytes));
+    head.extend([0; 8]);
+    let dir = container_dir(root, name);
+    let blobs = [("Save Game Data", Source::Data(data)), ("Save Game Header", Source::Data(&head))];
+    commit(&dir, 1, name, name, &blobs).unwrap();
+    dir
 }
 
 /// The newest readable version of the container in `dir`, read only.

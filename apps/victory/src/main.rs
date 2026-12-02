@@ -15,7 +15,7 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -164,6 +164,37 @@ enum Command {
     Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
     Config,
+    /// List the chapter library (`%LOCALAPPDATA%\foxhound\chapters`, see
+    /// docs/esc-menu.md): one line a chapter, `chapter`, its folder, its
+    /// name, when its newest save was written (Unix seconds, or `-`) and its
+    /// saves' names, separated by tabs. Only reads.
+    Chapters {
+        /// The library folder, instead of the default.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Put a chapter of the library into a profile's saves folder: the saves
+    /// folder copied to --backup and compared first, then the story saves
+    /// swapped for the chapter's (see crates/victory-hle/src/chapters.rs). For
+    /// the launcher, while the title is not running.
+    ChapterSwap {
+        /// The chapter's folder name in the library.
+        #[arg(long)]
+        chapter: String,
+        /// The library folder, instead of the default.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The profile's data folder (`VICTORY_DATA_DIR`).
+        #[arg(long)]
+        data: PathBuf,
+        /// Other profiles' data folders, where the saves folder's place is
+        /// looked up when the profile has none yet.
+        #[arg(long)]
+        like: Vec<PathBuf>,
+        /// The backup folder to make; it must not exist.
+        #[arg(long)]
+        backup: PathBuf,
+    },
     /// Fetch Microsoft's D3D12 Agility SDK runtime (`D3D12Core.dll`, from
     /// nuget.org, kept only when Microsoft signed it) into `D3D12` beside
     /// this program: Windows 10 needs it (see agility.rs).
@@ -278,6 +309,8 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
+        Command::Chapters { dir } => list_chapters(dir),
+        Command::ChapterSwap { chapter, dir, data, like, backup } => chapter_swap(&chapter, dir, &data, &like, &backup),
         #[cfg(windows)]
         Command::GetD3d12 => agility::get_d3d12(),
         #[cfg(windows)]
@@ -292,6 +325,44 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn library(dir: Option<PathBuf>) -> Result<PathBuf> {
+    dir.or_else(victory_hle::chapters::library_dir)
+        .ok_or_else(|| anyhow::anyhow!("no chapter library: LOCALAPPDATA is not set; give --dir"))
+}
+
+fn list_chapters(dir: Option<PathBuf>) -> Result<()> {
+    let dir = library(dir)?;
+    println!("library\t{}", dir.display());
+    for c in victory_hle::chapters::library(&dir) {
+        let written = c
+            .written()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or("-".to_owned(), |d| d.as_secs().to_string());
+        let saves: Vec<&str> = c.saves.iter().map(|s| s.title.as_str()).collect();
+        let clean = |t: &str| t.replace(['\t', '\r', '\n'], " ");
+        println!("chapter\t{}\t{}\t{written}\t{}", clean(&c.folder), clean(&c.name), clean(&saves.join("; ")));
+    }
+    Ok(())
+}
+
+fn chapter_swap(folder: &str, dir: Option<PathBuf>, data: &Path, like: &[PathBuf], backup: &Path) -> Result<()> {
+    use victory_hle::chapters;
+    let dir = library(dir)?;
+    let chapter = chapters::find(&dir, folder).map_err(anyhow::Error::msg)?;
+    let saves = chapters::saves_folder(data, like).map_err(anyhow::Error::msg)?;
+    println!("chapter\t{}\t{}", chapter.name, chapter.dir.display());
+    println!("saves\t{}", saves.display());
+    let done = chapters::swap(&chapter, &saves, backup).map_err(anyhow::Error::msg)?;
+    match &done.backup {
+        Some(b) => println!("backup\t{}\t{} files, compared", b.display(), done.backed_up),
+        None => println!("backup\t-\tthe saves folder was empty"),
+    }
+    println!("removed\t{}", done.removed.join(", "));
+    println!("copied\t{}", done.copied.join(", "));
+    println!("ok");
+    Ok(())
 }
 
 fn show_config() -> Result<()> {
