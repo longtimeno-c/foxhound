@@ -48,6 +48,8 @@ namespace Foxhound
     {
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint message, IntPtr wparam, IntPtr lparam);
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int how);
         [DllImport("dxgi.dll")] public static extern int CreateDXGIFactory1([In] ref Guid iid, out IDxgiFactory1 factory);
     }
 
@@ -495,6 +497,10 @@ namespace Foxhound
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
                     "The priority Windows gives the game's process. Changes at once. Higher can steady frame times when other programs are busy."),
+                new Opt("warmup", "Pipeline warm-up", false, "all",
+                    new string[] { "all", "300", "120", "used" },
+                    new string[] { "All, before the game (default)", "Up to 5 minutes, the rest on later starts", "Up to 2 minutes, the rest on later starts", "Only those earlier sessions drew with" },
+                    "Before the game starts, the graphics driver compiles the pipelines the title makes (about 84,000), once per version of Foxhound and of the driver; later starts skip those made already. All: the first time 25-40 minutes on an 8-core processor, then seconds. Those earlier sessions drew with go first, so a time limit makes them and leaves the rest to later starts. What is not compiled ahead is compiled when a scene first needs it, with a slow or black picture for a while. Skip on the loading screen stops it at any time, and nothing made is lost."),
                 new Opt("build", "Layer build", false, "release",
                     new string[] { "release", "diag" },
                     new string[] { "Release", "Diagnostics (slower; F2 saves the frame)" },
@@ -1076,7 +1082,7 @@ namespace Foxhound
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(560, 236);
+            ClientSize = new Size(560, 256);
             Label head = Theme.Label("Getting ready", Theme.Head, Theme.Text);
             head.Location = new Point(24, 18);
             stage = Theme.Label("", Theme.Body, Theme.Text);
@@ -1086,12 +1092,12 @@ namespace Foxhound
             bar.Style = ProgressBarStyle.Marquee; bar.MarqueeAnimationSpeed = 25;
             detail = new Label();
             detail.Font = Theme.Small; detail.ForeColor = Theme.Dim;
-            detail.Location = new Point(26, 114); detail.Size = new Size(508, 66);
+            detail.Location = new Point(26, 114); detail.Size = new Size(508, 86);
             Button cancel = Theme.Button("Cancel", false);
-            cancel.Location = new Point(444, 186); cancel.Width = 90;
+            cancel.Location = new Point(444, 206); cancel.Width = 90;
             cancel.Click += delegate { if (Cancelled != null) Cancelled(); };
             skip = Theme.Button("Skip: compile while playing", false);
-            skip.Location = new Point(236, 186); skip.Width = 198;
+            skip.Location = new Point(236, 206); skip.Width = 198;
             skip.Visible = false;
             skip.Click += delegate { skip.Enabled = false; if (Skipped != null) Skipped(); };
             Controls.AddRange(new Control[] { head, stage, bar, detail, skip, cancel });
@@ -1451,6 +1457,8 @@ namespace Foxhound
         string logPath = "";
         IntPtr window = IntPtr.Zero;
         bool quitting;
+        bool stopping;         // the launcher's "Stop the game" ended it
+        Button play;
 
         string Victory { get { return Path.Combine(here, Settings.Diag(store) ? "victory-diag.exe" : "victory.exe"); } }
 
@@ -1512,12 +1520,12 @@ namespace Foxhound
             status.Font = Theme.Small; status.ForeColor = Theme.Accent;
             status.Location = new Point(x, y); status.Size = new Size(w, 34);
             y += 38;
-            Button play = Theme.Button("Play", true);
+            play = Theme.Button("Play", true);
             play.Location = new Point(x, y); play.Size = new Size(200, 40);
             Button keys = Theme.Button("Controls", false);
             keys.Location = new Point(x + 212, y + 3); keys.Width = 104;
             keys.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
-            play.Click += delegate { Play(); };
+            play.Click += delegate { if (game != null) StopGame(); else Play(); };
             Button shortcut = Theme.Button("Desktop shortcut", false);
             shortcut.Location = new Point(x + 324, y + 3); shortcut.Width = 128;
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
@@ -1816,21 +1824,37 @@ namespace Foxhound
                     if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
                 began = DateTime.Now;
-                Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of Foxhound or of the graphics driver.", -1, 0);
+                // The warm-up setting: all; a time limit (seconds), the rest on later starts; or only those
+                // earlier sessions drew with. Each pipeline made is written down at once, so a Skip, a Cancel or
+                // a limit loses nothing: the next start goes on where this one stopped.
+                string warmup = store.Get("warmup", "all");
+                string warmArgs = warmup == "used" ? "warm --used" : (warmup == "300" || warmup == "120") ? "warm --seconds " + warmup : "warm";
+                string limitText = warmup == "used" ? " Only those earlier sessions drew with (setting Pipeline warm-up)."
+                    : warmup == "all" ? "" : string.Format(" At most {0} minutes now, the rest on later starts (setting Pipeline warm-up).", int.Parse(warmup) / 60);
+                Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of Foxhound or of the graphics driver." + limitText, -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                int warmCode = RunTool("warm", toolEnv, prepLog, delegate(string line)
+                int warmCode = RunTool(warmArgs, toolEnv, prepLog, delegate(string line)
                 {
-                    Match k = Regex.Match(line, @"^(\d+) pipelines known");
-                    if (k.Success) known = int.Parse(k.Groups[1].Value);
+                    Match k = Regex.Match(line, @"^(\d+) pipelines known, (\d+) made before .*; (\d+) to make");
+                    if (k.Success)
+                    {
+                        known = int.Parse(k.Groups[1].Value);
+                        int toMake = int.Parse(k.Groups[3].Value);
+                        if (toMake > 0)
+                            Stage("Compiling pipelines", string.Format("{0:N0} to compile of {1:N0} known ({2:N0} made before). Estimating the time...", toMake, known, int.Parse(k.Groups[2].Value)) + limitText, 0, toMake);
+                        return;
+                    }
                     Match m = Regex.Match(line, @"^(\d+) of (\d+), ");
                     if (!m.Success) return;
                     int done = int.Parse(m.Groups[1].Value), all = int.Parse(m.Groups[2].Value);
                     double spent = (DateTime.Now - began).TotalSeconds;
                     double left = done > 0 ? spent * (all - done) / done : 0;
+                    if (warmup == "300" || warmup == "120") left = Math.Min(left, Math.Max(0, int.Parse(warmup) - spent));
                     string rest = left >= 90 ? string.Format("about {0:0} minutes left", left / 60) : string.Format("about {0:0} s left", left);
-                    string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; they are then compiled as scenes need them, with a slow picture at first." : "";
-                    Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
+                    string rate = spent > 0 ? string.Format(", {0:0} a second", done / spent) : "";
+                    string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; what is made is kept, the next start goes on from here, and the rest is compiled as scenes need them, with a slow picture at first." : "";
+                    Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}{2}, {3}.", done, all, rate, rest) + slow + limitText, done, all);
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (cancelled) { PrepareFailed("Cancelled.", 1); return; }
@@ -1841,8 +1865,8 @@ namespace Foxhound
                     return;
                 }
                 Stage("Starting the title", known == 0
-                    ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead. F1 while playing: settings."
-                    : "The window appears in about half a minute. F1 while playing: settings, restart, quit.", -1, 0);
+                    ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead, if the game is quit with Alt+F4 or F1's Quit (not ended in the Task Manager). F1 while playing: settings."
+                    : "The window appears in about half a minute. F1 while playing: settings, restart, quit. Alt+F4 quits.", -1, 0);
                 Ui(delegate { Start(exe, console, env); });
             }
             catch (Exception e)
@@ -1965,8 +1989,12 @@ namespace Foxhound
             if (game != null) { try { game.Dispose(); } catch (Exception) { } game = null; }
             if (log != null) { lock (log) { log.Dispose(); } log = null; }
             window = IntPtr.Zero;
+            if (stopping && text.StartsWith("The title ended", StringComparison.Ordinal)) text = "The game was stopped. Log: " + Path.GetFileName(logPath);
+            stopping = false;
+            play.Text = "Play";
             status.Text = text;
             panel.Fill();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Show();
             Activate();
         }
@@ -2013,6 +2041,11 @@ namespace Foxhound
                 if (h == IntPtr.Zero) return;
                 window = h;
                 if (loading != null) { loading.Close(); loading = null; }
+                // The launcher stays in the taskbar while the game runs (minimized, not brought in front of
+                // the game), its Play button now "Stop the game": a way out that needs no key.
+                play.Text = "Stop the game";
+                status.Text = "The game is running. F1 in the game: settings, restart, quit. Alt+F4 in the game, or this button: quit.";
+                if (!prepareOnly) Native.ShowWindow(Handle, 7);   // SW_SHOWMINNOACTIVE
             }
         }
 
@@ -2060,7 +2093,7 @@ namespace Foxhound
                     if (o.Key == "priority") SetPriority();
                 };
                 menu.Restart += delegate { RestartGame(); };
-                menu.Quit += delegate { quitting = true; EndGame(); };
+                menu.Quit += delegate { quitting = true; EndGame(false); };
             }
             menu.Refill();
             PlaceMenu();
@@ -2080,22 +2113,49 @@ namespace Foxhound
             if (window != IntPtr.Zero) Native.SetForegroundWindow(window);
         }
 
-        // Asks the window to close, then ends the process (the title has no way out of its own).
-        void EndGame()
+        // How long a game asked to close has to end by itself before its process is ended: its suspend
+        // routines (1 s), a game save under way (up to 10 s), then the pipelines it compiled are saved.
+        const int EndGrace = 30000;
+
+        // Closes the game as its window's close button and Alt+F4 do (WM_SYSCOMMAND SC_CLOSE: the title's
+        // suspend routines run, a game save under way is let finish, the compiled pipelines and the list of
+        // those drawn with are saved for the next start); ends the process if it is not gone after EndGrace
+        // (the title has no way out of its own). A plain WM_CLOSE, as CloseMainWindow sends, reached none of
+        // that, and the process was ended 2.5 s later, before the pipelines were saved. `wait`: returns once
+        // the game is gone; else at once, and Watch sees it go.
+        void EndGame(bool wait)
         {
             if (menu != null) menu.Hide();
             Process p = game;
             if (p == null) return;
             try
             {
-                if (!p.HasExited) { p.CloseMainWindow(); if (!p.WaitForExit(2500)) EndProcess(p); p.WaitForExit(5000); }
+                if (p.HasExited) return;
+                if (window == IntPtr.Zero || !Native.PostMessage(window, 0x0112, (IntPtr)0xF060, IntPtr.Zero)) EndProcess(p);
             }
-            catch (Exception) { }
+            catch (Exception) { return; }
+            ThreadStart finish = delegate
+            {
+                try { if (!p.WaitForExit(EndGrace)) EndProcess(p); p.WaitForExit(5000); }
+                catch (Exception) { }
+            };
+            if (wait) finish();
+            else { Thread t = new Thread(finish); t.IsBackground = true; t.Start(); }
+        }
+
+        // The launcher window's "Stop the game".
+        void StopGame()
+        {
+            if (game == null) return;
+            if (MessageBox.Show(this, "Stop the game?\n\nIt is closed as Alt+F4 does: a game save under way is let finish. Progress since the title's last save is lost.", "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            stopping = true;
+            status.Text = "Stopping the game...";
+            EndGame(false);
         }
 
         void RestartGame()
         {
-            EndGame();
+            EndGame(true);
             BackToLauncher("");
             Play();
         }

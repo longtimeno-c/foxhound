@@ -133,6 +133,10 @@ enum Command {
         /// has them when a run first asks for one.
         #[arg(long, conflicts_with = "used")]
         waited: bool,
+        /// Hands out no new pipelines after this many seconds; the rest are
+        /// made on a later warm-up (each one made is written down at once).
+        #[arg(long)]
+        seconds: Option<u64>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -248,7 +252,9 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, waited } => warm::run(jobs, limit, again, used, these, waited),
+        Command::Warm { jobs, limit, again, used, these, waited, seconds } => {
+            warm::run(jobs, limit, again, used, these, waited, seconds)
+        }
         Command::Run {
             exe,
             unimplemented,

@@ -18,6 +18,10 @@ const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
+/// A progress line after every so many pipelines (read by the launcher:
+/// "<made> of <all>, <seconds> s, ...").
+const PROGRESS_EVERY: usize = 250;
+
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
@@ -26,7 +30,16 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, waited: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    these: Option<String>,
+    waited: bool,
+    seconds: Option<u64>,
+) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
@@ -53,7 +66,16 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // `--waited` (ported from VIctory-NVIDIA 14490dab): compute pipelines and
     // passes over the screen, which a run waits for, and no earlier run drew
     // with (those are `--used`'s).
-    let waiting = if waited { known::waited(&dir) } else { HashSet::new() };
+    // `VICTORY_WARM_WAITED_FIRST=1` (off by default): after those earlier
+    // runs drew with, the pipelines a run waits for when one is first asked
+    // for (`--waited`'s: compute pipelines and passes over the screen), then
+    // the rest. A run whose early list is short (a first run, or one that
+    // ended without its last saves: 23 of some 2,000 drawn with, 2026-12-02)
+    // otherwise finds the ones it needs spread over the whole warm-up, and a
+    // Skip after a few minutes leaves nearly all of them to be compiled in
+    // the run, behind a black picture.
+    let waited_first = std::env::var_os("VICTORY_WARM_WAITED_FIRST").is_some_and(|v| v == "1");
+    let waiting = if waited || waited_first { known::waited(&dir) } else { HashSet::new() };
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
@@ -64,7 +86,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 && (!waited || (waiting.contains(key) && !early.contains(key)))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all.sort_by_key(|&n| {
+        let key = keys[n].as_str();
+        (!early.contains(key), waited_first && !waiting.contains(key), key)
+    });
+    if waited_first {
+        let ahead = all.iter().filter(|&&n| early.contains(keys[n].as_str()) || waiting.contains(keys[n].as_str())).count();
+        println!("VICTORY_WARM_WAITED_FIRST: {ahead} drawn with before or waited for go first");
+    }
     if waited {
         println!("--waited: {} compute pipelines and passes over the screen known, {} of them left to make", waiting.len(), all.len());
     }
@@ -79,6 +108,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         all.len()
     );
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
+    let deadline = seconds.map(Duration::from_secs);
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
@@ -88,7 +118,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // (`--seconds`: no new chunk past the time; the one in hand is finished.)
+                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed))
+                    && deadline.is_none_or(|d| began.elapsed() < d)
+                {
                     let mut rest = chunk;
                     while !rest.is_empty() {
                         let (made, ended) = child(rest, |n, ms, there| {
@@ -99,8 +132,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                            // Every 250 (1,000 before): a cold driver makes some 40 a
+                            // second here, and the launcher's bar moved every 25 s.
+                            if count.is_multiple_of(PROGRESS_EVERY) {
+                                let spent = began.elapsed().as_secs_f64();
+                                println!("{count} of {}, {spent:.0} s, {:.0} a second", all.len(), count as f64 / spent.max(0.001));
                             }
                             drop(state);
                             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
@@ -134,6 +170,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if let Some(d) = deadline
+        && times.len() + crashed < all.len()
+    {
+        println!("--seconds {}: {} left for a later warm-up", d.as_secs(), all.len() - times.len() - crashed);
+    }
     Ok(())
 }
 
