@@ -3177,6 +3177,63 @@ impl CardPlan {
             }
         }
     }
+
+    /// With `VICTORY_GPU_RO_CHECK=1`: a warning for each piece the compare
+    /// found changed that overlaps title memory with a read-only GPU
+    /// protection (shaders should not have written it, so leaving such
+    /// memory out of declared writes would lose nothing).
+    ///
+    /// With `VICTORY_GPU_RO_GUARD=1` (and the skip): the same look at the
+    /// ranges it kept whole, and a changed piece in read-only memory turns
+    /// the skip off for the run (`shadow::gpu_ro_guard_trip`, one warning).
+    fn gpu_readonly_found(&self, differs: &[u32]) {
+        if !crate::shadow::gpu_ro_looked_at() {
+            return;
+        }
+        let checking = crate::shadow::gpu_ro_check();
+        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
+            let (base, len) = r.shadow.span();
+            for p in 0..r.span.pieces {
+                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                    continue;
+                }
+                let (from, to) = r.shadow.card_piece(&r.span, p);
+                let at = base + from as u64;
+                let n = (to - from) as u64;
+                if crate::shadow::overlaps_gpu_readonly(at, n) {
+                    if !checking {
+                        // Only a piece wholly in read-only memory trips the guard (only a range kept
+                        // whole declares one); a straddling piece is counted.
+                        if !crate::shadow::within_gpu_readonly(at, n) {
+                            crate::shadow::gpu_ro_guard_straddle();
+                            continue;
+                        }
+                        if crate::shadow::gpu_ro_guard_trip() {
+                            tracing::warn!(
+                                piece = format_args!("{at:#x}..{:#x}", at + n),
+                                declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
+                                copy = format_args!("{base:#x}+{len:#x}"),
+                                "VICTORY_GPU_RO_GUARD: a range kept whole changed in memory with a read-only GPU protection: \
+                                 the skip of such memory is off for the rest of the run"
+                            );
+                        }
+                        return;
+                    }
+                    let hit = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if hit <= 16 || hit.is_power_of_two() {
+                        tracing::warn!(
+                            hit,
+                            piece = format_args!("{at:#x}..{:#x}", at + n),
+                            declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
+                            copy = format_args!("{base:#x}+{len:#x}"),
+                            "VICTORY_GPU_RO_CHECK: the compare found changed bytes in memory with a read-only GPU protection"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What a submission does for copies in the card's memory.
@@ -6293,6 +6350,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.gpu_readonly_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -6700,6 +6758,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.gpu_readonly_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -11634,6 +11693,27 @@ impl Meter {
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
                 );
+            }
+            let ro_left = crate::shadow::GPU_RO_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if ro_left > 0.0 {
+                tracing::info!(
+                    "{ro_left:.1} MB per frame declared written by shaders in memory with a read-only GPU protection, left out (VICTORY_GPU_RO_SKIP)"
+                );
+            }
+            // `VICTORY_GPU_RO_GUARD`, once a minute: that it ran, and whether it tripped.
+            if crate::shadow::gpu_ro_guard() {
+                static AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+                let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
+                if at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+                    *at = Some(std::time::Instant::now());
+                    let [seen, kept, trips, straddles] = crate::shadow::GUARD_STATS.each_ref().map(|a| a.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "the read-only skip's guard since the start (VICTORY_GPU_RO_GUARD): {seen} declared ranges touching read-only \
+                         memory, {kept} of them kept whole and checked, tripped {trips} times (the skip is {} now); straddles changed: \
+                         {straddles} (pieces partly read-only that changed: no trip)",
+                        if trips > 0 { "off" } else { "on" }
+                    );
+                }
             }
         }
         {

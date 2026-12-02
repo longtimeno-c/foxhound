@@ -176,6 +176,8 @@ $presets = [ordered]@{
     'thin-locks'    = @{ VICTORY_THIN_SEEN_FIRST = '1'; VICTORY_THIN_LOOKUPS = '1'; VICTORY_THIN_VIEWS = '1'; VICTORY_THIN_QUIET_WRITES = '1' }
     # docs/upstream-083.md (upstream 618da3c): DirectStorage's writes skip the guards' lock where nothing is guarded (on by default upstream)
     'lock-trim'     = @{ VICTORY_LOCK_TRIM = '1' }
+    # docs/upstream-083.md (upstream a22f620, 70abcab, 20ee694, 1cbf91b): shader writes leave out GPU read-only title memory, with the guard (on by default upstream since d060d17)
+    'ro-skip'       = @{ VICTORY_GPU_RO_SKIP = '1'; VICTORY_GPU_RO_GUARD = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
