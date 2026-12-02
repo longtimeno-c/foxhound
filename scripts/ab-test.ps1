@@ -90,6 +90,11 @@ $presets = [ordered]@{
     'window-1m'     = @{ VICTORY_RAM_LINE = '1'; VICTORY_WINDOW_KB = '1024' }
     'window-tails'  = @{ VICTORY_RAM_LINE = '1'; VICTORY_WINDOW_KB = '1024'; VICTORY_WINDOW_TAILS = '1' }
     'ram-lean'      = @{ VICTORY_RAM_LINE = '1'; VICTORY_LIST_IDLE_S = '30'; VICTORY_SCRATCH_IDLE_S = '30'; VICTORY_ALLOCATOR_MATCH = '1'; VICTORY_RAM_KEEP_S = '30'; VICTORY_WINDOW_KB = '1024'; VICTORY_WINDOW_TAILS = '1' }
+    # Round 4 (docs/memory-commit.md, "Fourth round"): allocators grown past 2,048 title calls let go after their
+    # run; our heap purged every 10 s; and both on top of ram-lean
+    'alloc-most'    = @{ VICTORY_RAM_LINE = '1'; VICTORY_ALLOCATOR_MOST = '2048' }
+    'heap-purge'    = @{ VICTORY_RAM_LINE = '1'; VICTORY_HEAP_PURGE_S = '10' }
+    'ram-lean2'     = @{ VICTORY_RAM_LINE = '1'; VICTORY_LIST_IDLE_S = '30'; VICTORY_SCRATCH_IDLE_S = '30'; VICTORY_ALLOCATOR_MATCH = '1'; VICTORY_RAM_KEEP_S = '30'; VICTORY_WINDOW_KB = '1024'; VICTORY_WINDOW_TAILS = '1'; VICTORY_ALLOCATOR_MOST = '2048'; VICTORY_HEAP_PURGE_S = '10' }
     # Upstream PR candidates (docs/pr-candidates.md), off by default until measured:
     # #404, the list of steps done on the card recorded on a thread of its own
     'card-rec'      = @{ VICTORY_CARD_REC = '1' }

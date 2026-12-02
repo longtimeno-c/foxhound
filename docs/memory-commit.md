@@ -254,6 +254,92 @@ minutes, and the allocator classes. If most recordings are under 256 calls and f
 `VICTORY_ALLOCATOR_MATCH=256`. If the interface shows wrong vertices or flickers, drop `VICTORY_WINDOW_TAILS`
 first (`window-1m` and `window-tails` presets).
 
+## Fourth round: what the cuts saved, and the card's memory in the private bytes
+
+Third session (2026-12-02, logs `foxhound-20261202-061342.log`, `ram-lean`, and `-062316.log`, short) against
+the second (`-020137.log`, no cuts). The two `ram-lean` logs carry the same switches in their launcher line,
+`VICTORY_WINDOW_TAILS=1` included. The first is about four minutes in play; the old one ran ten. So the figures
+below compare the same minute of play. The routes and the DLSS mode (performance against balanced) differ.
+
+| Minute of play 1 to 4 | no cuts (020137) | `ram-lean` (061342) |
+|---|---|---|
+| process private | 25.8-26.3 GB | 25.5-25.8 GB |
+| working set (private and shared) | 20.6-21.2 GB | 19.8-20.4 GB |
+| RAM free; the PC's commit | 0.85-1.15 GB; 51.0-51.4 of 57.3 GB | 3.3-3.9 GB; 47.7-48.0 of 57.3 GB |
+| windows outside buffers; all host copies | 3.34-3.47 GB; 4.3-4.4 GB | 2.17-2.34 GB; 3.1-3.5 GB |
+| allocators grown for, title calls (a list) | 0.99 M (699) rising to 1.9 M (1,295) | 0.81 M (584) to 0.96 M (677) |
+| let go by the idle switches | - | 105 lists, 14 preludes, 57 chunks (171 MB) |
+
+- **Windows** (`VICTORY_WINDOW_KB=1024` + `VICTORY_WINDOW_TAILS=1`): about 1.1 GB less, the one cut that shows
+  clearly. Without them the windows went on growing, to 4.8-6.1 GB at minutes 5 to 7 (private 28.8-31.0 GB, the
+  PC at 58.1 of 59.3 GB).
+- **Allocators** (`VICTORY_ALLOCATOR_MATCH`): their growth stays flat (calls a list 584 to 677, against 699 to
+  1,457 and rising without it). The private bytes don't show it by minute 4. The saving should come later, as the
+  old run's allocators kept growing.
+- **Idle lists, scratch, keep** (`VICTORY_LIST_IDLE_S`, `VICTORY_SCRATCH_IDLE_S`, `VICTORY_RAM_KEEP_S`): about
+  0.1 GB each. That is small, as round 3 expected.
+- Process private fell by only 0.0-0.8 GB at the same minute (0.3 on average), not the 2.5-5 GB round 3 expected. RAM free was
+  2-3 GB higher, but the PC's commit was already 3.4 GB lower in the menu, so most of that gap is other programs.
+
+### The card's memory is in the private bytes
+
+Measured on this PC (`lean::tests::where_card_memory_is_charged`, RTX 4070): 1 GiB of committed default-heap
+buffers added 1,026 MB of private and 0 MB of private working set; 1 GiB of textures, the same. So **everything
+the process holds in the card's own memory is in its private commit one for one, and none of it is in RAM**.
+
+That explains most of round 3's "left" figure, and the 9.7 GB jump:
+
+- in play, DXGI's local use was 6.5 GB at the first world frame and 8.1 GB twelve seconds later;
+- the private working set rose only 5.3 → 9.9 → 12.6 GB over the same two minutes in which private rose
+  11.1 → 21.4 → 25.8 GB.
+
+So the jump is mostly the world's textures and render targets made on the card. They cost page-file room, not
+RAM. The split line now names the card's memory, takes it out of "left", and prints the private bytes not in
+memory.
+
+Where the 25.8 GB private sat at minute 2 of play (061342, 06:19:50), with 12.6 GB of it in RAM:
+
+| Holder | GB | In RAM? |
+|---|---|---|
+| the card's own memory (DXGI local use) | about 8 | no |
+| the title's `XMemVirtualAlloc` heaps (9, all committed at the call) | 4.6 | the part it touched |
+| host copies of title memory (windows 2.3) | 3.2 | yes |
+| our heap (mimalloc; 1.5 in the menu) | 2.9 | yes |
+| the driver's other system-memory buffers | 1.9 | yes |
+| host lists and preludes, empty (1,651) | 1.4 | mostly |
+| scratch chunks, texture staging | 0.2 | yes |
+| left: allocators' growth, driver heaps, 2,800-5,700 pipelines (the library line) | about 3.6 | mostly |
+
+Outside the private bytes, the title's physical pages (6.8 GB of pagefile-backed sections) are in RAM and in the
+PC's commit; the working set's shared 7.8 GB is them plus mapped files.
+
+So, for RAM:
+
+- **The title's own memory** is the largest part: 6.8 GB of physical pages, all touched, plus up to 4.6 GB of
+  heaps.
+- **Ours** is next: copies 3.2, heap 2.9, driver buffers 1.9, lists and allocators 3-5 GB.
+- **Lazy commit of the title's heaps** would cut commit, not RAM, since untouched pages aren't in RAM. It is still
+  not done (the risks above); `VICTORY_MEMORY_MAP=1`'s "not in memory" figure would size it.
+
+### New switches (round 4, all off by default, unmeasured; `crates/victory-gpu/src/lean.rs`)
+
+| Switch | What it does | Expected | Cost |
+|---|---|---|---|
+| `VICTORY_ALLOCATOR_MOST=N` (title calls, 64 or more) | a host list whose allocator ever held a recording of N calls or more is let go after its run (to the bury thread), not pooled; a new list takes its place when one is needed. The driver keeps an allocator's command memory at its peak and gives none back on a reset | 2048: 0.1-0.4 GB (36 lists at 2,048 or more with `ALLOCATOR_MATCH` in 061342; more without it). 1024 or 512: 0.3-1.8 GB, as 650 lists held 512-2,047 | a list made (about 30 us) and its command memory grown again per recording of N or more: under 1 a second at 2048, about 70 at 512 (061342's counts) |
+| `VICTORY_HEAP_PURGE_S=N` | every N s, a thread of its own calls mimalloc's `mi_collect(true)`: every arena range waiting out its 1 s purge delay is decommitted now. The line counts the MB each purge gave back | unknown: 0-0.5 GB of the 2.9 GB; the counter says | a moment of Windows' address-space lock on that thread; memory freed and asked again is committed again |
+
+The first host memory line now also says "N lists with allocators grown past VICTORY_ALLOCATOR_MOST" and "M MB of
+our heap in K purges".
+
+**Recommended set:** `ram-lean2` = `ram-lean` + `VICTORY_ALLOCATOR_MOST=2048` + `VICTORY_HEAP_PURGE_S=10`. Run it
+against `ram-lean` for 15 minutes or more in the same route (A-B-B-A). The allocators' and windows' growth shows
+after minute 5. Read the split line's "left" and "private not in memory", and both new counters.
+
+- If the p99 holds, try `VICTORY_ALLOCATOR_MOST=1024`, then `512`.
+- If the heap counter stays near 0 MB, drop `VICTORY_HEAP_PURGE_S`: our heap is then live data, not free pages.
+- The biggest RAM lever left on our side is the host copies (3.2 GB). `VICTORY_PLACED_READS` (docs/placed-reads.md)
+  reads title memory in place instead of copying it, once its noise is solved.
+
 ## Testing with the game
 
 1. Run the usual save and route twice, once with `VICTORY_MEMORY_MAP=1` and once without. Watch for a difference

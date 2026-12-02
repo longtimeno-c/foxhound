@@ -432,6 +432,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
+        // An allocator grown past `VICTORY_ALLOCATOR_MOST` title calls is
+        // not kept: the driver never gives its command memory back.
+        if crate::lean::allocator_most().is_some_and(|most| host.peak_calls() >= most) {
+            crate::lean::trimmed(crate::lean::Trim::Grown, 1, 0);
+            crate::host::retire(host);
+            continue;
+        }
         let bytes = host.scratch_kept();
         // (Its allocator's size class from its peak, after the reset counted
         // the recording that ended.)

@@ -87,6 +87,31 @@ pub(crate) fn allocator_match() -> Option<u64> {
     })
 }
 
+/// `VICTORY_ALLOCATOR_MOST=N` (off by default; N title calls, 64 or more):
+/// a host list whose command allocator ever held a recording of N title
+/// calls or more is let go after its run instead of going back to the idle
+/// stacks, and a list made new takes its place when one is needed. The
+/// driver keeps an allocator's command memory at the most ever recorded
+/// into it and gives none back on a reset (`tests::where_buffers_are_charged`),
+/// so without it every allocator that once took a big pass holds that
+/// memory for the run: in the third session (`ram-lean`, log 061342) 690 of
+/// 1,470 host lists had allocators grown for 512 calls or more, while
+/// recordings of 512 or more were 4 to 70 a second. The memory goes back to
+/// the PC (it is in RAM, written by the driver), unlike the card's memory
+/// that is also in the process's private commit. Cost: one list made a
+/// second (some 30 us, on the thread that takes a list) and its command
+/// memory grown again, for each recording of N calls or more: under one a
+/// second at 2048, some 70 at 512 (that session's counts). Works with or
+/// without `VICTORY_ALLOCATOR_MATCH`; the line counts what it let go.
+pub(crate) fn allocator_most() -> Option<u64> {
+    static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    *MOST.get_or_init(|| allocator_most_from(std::env::var("VICTORY_ALLOCATOR_MOST").ok().as_deref()))
+}
+
+fn allocator_most_from(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().filter(|&n| n >= 64)
+}
+
 /// What the switches let go of.
 #[derive(Clone, Copy)]
 pub(crate) enum Trim {
@@ -96,10 +121,15 @@ pub(crate) enum Trim {
     Preludes,
     /// Spare scratch chunks (`VICTORY_SCRATCH_IDLE_S`), with bytes.
     Chunks,
+    /// Host lists whose allocators grew past `VICTORY_ALLOCATOR_MOST`.
+    Grown,
+    /// Our heap's committed memory given back by `VICTORY_HEAP_PURGE_S`
+    /// (rounds, and bytes by the heap's own count).
+    Heap,
 }
 
 /// Since the start, by [`Trim`]: things let go, and their bytes.
-static TRIMMED: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+static TRIMMED: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
 
 pub(crate) fn trimmed(what: Trim, count: u64, bytes: u64) {
     TRIMMED[what as usize][0].fetch_add(count, Relaxed);
@@ -228,9 +258,11 @@ fn line_on() -> bool {
     })
 }
 
-/// Starts the line's thread, once, if it is asked for. Called by the sweep.
+/// Starts the line's thread, once, if it is asked for, and the heap purge's
+/// ([`heap_purge_ms`]). Called by the sweep.
 pub(crate) fn start_line() {
     static STARTED: std::sync::Once = std::sync::Once::new();
+    start_heap_purge();
     if !line_on() {
         return;
     }
@@ -245,6 +277,56 @@ pub(crate) fn start_line() {
             tracing::warn!(error = %e, "no thread for the host memory line");
         }
     });
+}
+
+/// `VICTORY_HEAP_PURGE_S=N` (off by default; 1 to 3600): every N seconds a
+/// thread of its own asks mimalloc (our heap, `crate::heap`) to give back
+/// to Windows at once what it holds free: `mi_collect(true)`, which purges
+/// every range of its arenas that waits for its purge delay (1 s, and only
+/// done when some thread next allocates) and the free pages of the calling
+/// thread. Our heap held 1.5 GB committed in the menu and 2.9 GB in play in
+/// the third session (log 061342); how much of it was free is not said in a
+/// release build, so the line counts what the purges gave back (the heap's
+/// committed bytes before and after each). Cost: the decommits take
+/// Windows' address-space lock for a moment, on that thread, off the frame
+/// path; a block freed and asked for again is committed again.
+pub(crate) fn heap_purge_ms() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| env_seconds("VICTORY_HEAP_PURGE_S"))
+}
+
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+fn start_heap_purge() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let Some(every) = heap_purge_ms() else {
+        return;
+    };
+    if crate::heap::name() != "mimalloc" {
+        return;
+    }
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-heap-purge".into()).spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(every));
+                purge_heap();
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no thread for the heap purge");
+        }
+    });
+}
+
+/// One purge of our heap ([`heap_purge_ms`]); what it gave back is counted.
+fn purge_heap() {
+    let before = our_heap().map_or(0, |h| h[0]);
+    // SAFETY: mimalloc's own call; it takes its own locks.
+    unsafe { mi_collect(true) };
+    let after = our_heap().map_or(before, |h| h[0]);
+    trimmed(Trim::Heap, 1, before.saturating_sub(after));
 }
 
 /// The process's memory as Windows counts it, in bytes.
@@ -314,10 +396,11 @@ fn log_line() {
          {} preludes alive ({} kept), grown for {} title calls in all ({} a list); the lists' scratch chunks: {} \
          alive {} MB, of them {} spare {} MB; their other upload buffers: {} alive {} MB; host copies of title \
          memory: {} alive {} MB, of them {} windows outside buffers {} MB (grid by VICTORY_WINDOW_KB); staging \
-         buffers of textures {} MB; private beyond what this line counts (the title's heaps, the allocators' \
+         buffers of textures {} MB; private beyond what this line counts (the title's heaps, the card's memory, the allocators' \
          command memory, the driver's and our heaps; VICTORY_MEMORY_MAP=1's commit books split the title's part) \
          {} MB; let go since the start: {} idle lists and {} preludes (VICTORY_LIST_IDLE_S), {} chunks {} MB \
-         (VICTORY_SCRATCH_IDLE_S); VICTORY_ALLOCATOR_MATCH {}, VICTORY_RAM_KEEP_S {}",
+         (VICTORY_SCRATCH_IDLE_S), {} lists with allocators grown past VICTORY_ALLOCATOR_MOST ({}), {} MB of our \
+         heap in {} purges (VICTORY_HEAP_PURGE_S); VICTORY_ALLOCATOR_MATCH {}, VICTORY_RAM_KEEP_S {}",
         mb(private),
         mb(working),
         mb(commit),
@@ -347,6 +430,10 @@ fn log_line() {
         trimmed[Trim::Preludes as usize][0],
         trimmed[Trim::Chunks as usize][0],
         mb(trimmed[Trim::Chunks as usize][1]),
+        trimmed[Trim::Grown as usize][0],
+        allocator_most().map_or_else(|| "off".to_string(), |n| format!("{n} calls")),
+        mb(trimmed[Trim::Heap as usize][1]),
+        trimmed[Trim::Heap as usize][0],
         allocator_match().map_or_else(|| "off".to_string(), |n| format!("from {n} calls")),
         ram_keep_ms().map_or_else(|| "off".to_string(), |ms| format!("{} s", ms / 1000)),
     );
@@ -375,7 +462,11 @@ fn split_line(lists: u64, named: u64) {
     let p = process_memory();
     let title = TITLE_MEMORY.get().map(|probe| probe());
     let heap = our_heap();
-    let non_local = crate::host::host().and_then(|h| h.video_memory()).map(|v| v[3]);
+    let video = crate::host::host().and_then(|h| h.video_memory());
+    let non_local = video.map(|v| v[3]);
+    // The card's own memory the process uses: in its private commit one for
+    // one, not in the PC's RAM (`tests::where_card_memory_is_charged`).
+    let card = video.map(|v| v[1]);
     let recorded: Vec<u64> = RECORDED.iter().map(|r| r.swap(0, Relaxed)).collect();
     let peaks: Vec<u64> = PEAKS.iter().map(|r| r.load(Relaxed) as i64).map(|n| n.max(0) as u64).collect();
     let [copied, slot_held, slot_bytes, list_held, list_bytes, lengthless, lengthless_bytes, grid] =
@@ -391,6 +482,7 @@ fn split_line(lists: u64, named: u64) {
         .saturating_sub(title_private)
         .saturating_sub(heap_committed)
         .saturating_sub(driver_buffers)
+        .saturating_sub(card.unwrap_or(0))
         .saturating_sub(floor);
     let title_text = title.map_or_else(
         || "not said (the title's books are kept only when the line is on from the start)".to_string(),
@@ -413,8 +505,9 @@ fn split_line(lists: u64, named: u64) {
     tracing::info!(
         "host memory split (VICTORY_RAM_LINE): process private {} MB ({} MB of it in memory), shared commit {} MB; \
          the first line named {} MB; the title: {}; our heap (mimalloc, our Rust code) {}; the driver's buffers in \
-         the PC's memory beyond those named (DXGI non-local use {} MB, less the named): {} MB; host lists and \
-         preludes {} at {:.2} MB empty: {} MB; left (the allocators' grown command memory, the driver's and runtime's \
+         the PC's memory beyond those named (DXGI non-local use {} MB, less the named): {} MB; the card's own \
+         memory (DXGI local use: in the private commit, not in RAM) {} MB; private not in memory {} MB; host lists \
+         and preludes {} at {:.2} MB empty: {} MB; left (the allocators' grown command memory, the driver's and runtime's \
          own heaps, pipelines, other code's heaps): {} MB. Recordings in the last minute by title calls: {}; host \
          lists by their allocator's peak: {} (the rest never recorded). Windows of title memory: {} MB ever copied \
          into; {} shown by a descriptor slot ({} MB), {} held by a list or pass ({} MB), {} asked for without a \
@@ -427,6 +520,8 @@ fn split_line(lists: u64, named: u64) {
         heap.map_or_else(|| "not said".to_string(), |h| format!("{} MB committed of {} MB reserved", mb(h[0]), mb(h[1]))),
         non_local.map_or_else(|| "not said".to_string(), |n| mb(n).to_string()),
         mb(driver_buffers),
+        card.map_or_else(|| "not said".to_string(), |c| mb(c).to_string()),
+        mb(p.private.saturating_sub(p.private_working)),
         lists,
         EMPTY_LIST_BYTES as f64 / (1u64 << 20) as f64,
         mb(floor),
@@ -463,6 +558,14 @@ mod tests {
         let held: Vec<u8> = vec![1; 8 << 20];
         let [committed, reserved] = super::our_heap().expect("mimalloc's statistics");
         assert!(committed >= held.len() as u64 && reserved >= committed, "{committed} {reserved}");
+    }
+
+    #[test]
+    fn allocator_most_takes_64_calls_or_more() {
+        use super::allocator_most_from as most;
+        assert_eq!([None, Some(""), Some("0"), Some("1"), Some("63"), Some("x")].map(most), [None; 6]);
+        assert_eq!(most(Some(" 2048 ")), Some(2048));
+        assert_eq!(most(Some("64")), Some(64));
     }
 
     #[test]
@@ -544,6 +647,76 @@ mod tests {
             look("that allocator gone");
         }
         drop(lists);
+        drop(kept);
+        look("all let go");
+    }
+
+    /// Whether the card's own memory is charged to the process's private
+    /// commit: 1 GiB of default-heap buffers and 1 GiB of textures, made
+    /// committed on this PC's card, with private, the private working set
+    /// and DXGI's local use before and after.
+    /// `cargo test -p victory-gpu --lib where_card_memory_is_charged -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a D3D12 card; prints figures"]
+    fn where_card_memory_is_charged() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let look = |what: &str| {
+            let p = super::process_memory();
+            let v = host.video_memory().unwrap_or_default();
+            let (commit, _, _) = super::system_memory();
+            eprintln!(
+                "{what}: private {} MB ({} MB in memory), the PC's commit {} MB, local use {} MB, non-local use {} MB",
+                p.private >> 20,
+                p.private_working >> 20,
+                commit >> 20,
+                v[1] >> 20,
+                v[3] >> 20
+            );
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let made = |desc: &D3D12_RESOURCE_DESC| {
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a resource on our device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
+                    .expect("a resource");
+            }
+            r.expect("a resource")
+        };
+        look("start");
+        let buffer = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 128 << 20,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut kept: Vec<ID3D12Resource> = (0..8).map(|_| made(&buffer)).collect();
+        look("1 GiB of default-heap buffers");
+        // 4096 x 4096 x 4 bytes = 64 MiB each.
+        let texture = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4096,
+            Height: 4096,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        kept.extend((0..16).map(|_| made(&texture)));
+        look("and 1 GiB of textures");
         drop(kept);
         look("all let go");
     }
