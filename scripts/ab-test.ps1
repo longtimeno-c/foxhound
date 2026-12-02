@@ -170,6 +170,8 @@ $presets = [ordered]@{
     'bvh-stub'      = @{ VICTORY_BVH_STUB = '1' }
     # docs/upstream-083.md (upstream 804431e): host memory pressure by the PC's own sizes; a graded texture cut (one of upstream 0.8.3's four launcher defaults)
     'pressure-relative' = @{ VICTORY_PRESSURE_RELATIVE = '1' }
+    # docs/upstream-083.md (upstream e10d6b4): the texture pass scans a copy of the queue without its lock (one of upstream 0.8.3's four launcher defaults)
+    'queue-snapshot' = @{ VICTORY_QUEUE_SNAPSHOT = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
