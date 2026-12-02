@@ -103,6 +103,8 @@ $presets = [ordered]@{
     'faces'         = @{ VICTORY_FACE_KERNELS = '1' }
     # #322, the sweep behind the flights: no settle every 1.5 s with the relay (read the slow-sweep line and p99)
     'sweep-ahead'   = @{ VICTORY_SWEEP_AHEAD = '1' }
+    # #412, pipelines named in warm-bad.txt left out in play (their draws dropped) instead of compiled
+    'skip-warm-bad' = @{ VICTORY_SKIP_WARM_BAD = '1' }
     # docs/vram-textures.md: never-uploaded textures before looks again; textures shown elsewhere looked at for good
     'fresh-first'   = @{ VICTORY_FRESH_FIRST = '1' }
     'recheck-shown' = @{ VICTORY_RECHECK_SHOWN = '1' }
