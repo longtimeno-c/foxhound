@@ -1832,6 +1832,8 @@ namespace Foxhound
         readonly Card card = Card.Detect();
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
         readonly TextBox gameBox, streamlineBox, cacheBox, extraBox;
+        readonly Button slDownload;
+        readonly int slBoxWidth;
         readonly Label status;
         readonly OptionsPanel panel;
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
@@ -1887,6 +1889,12 @@ namespace Foxhound
             gameBox = PathRow("Game folder", x, y, w, PickGame);
             y += 34;
             streamlineBox = PathRow("Streamline folder", x, y, w, PickStreamline);
+            // No folder set: NVIDIA's release can be downloaded for the player (launcher\Streamline.cs).
+            slBoxWidth = streamlineBox.Width;
+            slDownload = Theme.Button("Download from NVIDIA...", false);
+            slDownload.Location = new Point(x + w - 88 - 8 - 184, y - 1); slDownload.Size = new Size(184, 28);
+            slDownload.Click += delegate { DownloadStreamline(); };
+            Controls.Add(slDownload);
             y += 34;
             cacheBox = PathRow("Cache folder", x, y, w, PickCache);
             y += 42;
@@ -2040,6 +2048,8 @@ namespace Foxhound
             gameBox.Text = exe.Length > 0 ? Path.GetDirectoryName(exe) : "(not set)";
             string sl = Settings.StreamlineDir(store);
             streamlineBox.Text = sl.Length > 0 ? sl : "(not set: no DLSS)";
+            slDownload.Visible = sl.Length == 0;
+            streamlineBox.Width = sl.Length == 0 ? slBoxWidth - 192 : slBoxWidth;
             string cache = Settings.CacheDir(store);
             cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
         }
@@ -2121,7 +2131,7 @@ namespace Foxhound
 
         void FindStreamline()
         {
-            foreach (string guess in new string[] { Environment.GetEnvironmentVariable("VICTORY_STREAMLINE_DIR"), Path.Combine(here, "streamline") })
+            foreach (string guess in new string[] { Environment.GetEnvironmentVariable("VICTORY_STREAMLINE_DIR"), Path.Combine(here, "streamline"), StreamlineFetch.Destination(StreamlineFetch.DefaultRoot) })
             {
                 if (string.IsNullOrEmpty(guess) || !Directory.Exists(guess)) continue;
                 string found = InterposerFolder(guess, 3);
@@ -2160,6 +2170,20 @@ namespace Foxhound
                     return;
                 }
                 store.Set("streamline_dir", found);
+                if (store.Get("dlss", "off") == "off") store.Set("dlss", "balanced");
+                store.Save();
+                ShowPaths();
+                panel.Fill();
+            }
+        }
+
+        // NVIDIA's Streamline release downloaded, checked and set as the folder, once the player accepts NVIDIA's licence.
+        void DownloadStreamline()
+        {
+            using (StreamlineForm f = new StreamlineForm(StreamlineFetch.DefaultRoot))
+            {
+                if (f.ShowDialog(this) != DialogResult.OK || f.Bin == null) return;
+                store.Set("streamline_dir", f.Bin);
                 if (store.Get("dlss", "off") == "off") store.Set("dlss", "balanced");
                 store.Save();
                 ShowPaths();

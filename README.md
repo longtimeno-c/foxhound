@@ -124,9 +124,14 @@ copy's folder or .exe>` (see *Run*).
    | Layer build | Release, or Diagnostics if you built `victory-diag.exe` and put it beside the launcher: F2 then saves the frame being drawn for a bug hunt |
 
    **DLSS and Frame Generation are greyed out** until the launcher knows where NVIDIA's Streamline SDK is.
-   NVIDIA's licence does not let us ship it, so you download it once: `streamline-sdk-v2.14.16.zip` from
-   <https://github.com/NVIDIA-RTX/Streamline/releases>, unpack it anywhere, then in the launcher window press the
-   button in the **Streamline folder** row and choose the unpacked folder (or its `bin\x64`, which holds
+   NVIDIA's licence does not let us ship it, so it is downloaded once from NVIDIA: in the launcher window press
+   **Download from NVIDIA...** in the **Streamline folder** row, read NVIDIA's licence (linked there), tick
+   "I accept NVIDIA's licence" and press Download. The launcher fetches `streamline-sdk-v2.14.16.zip` (about
+   280 MB) from NVIDIA's GitHub release, with a progress bar and Cancel, checks that its SHA-256 is the release's
+   (starts with `32041e51db0c`) and that every DLL in its `bin\x64` is validly signed by NVIDIA Corporation, then
+   unpacks it to `%LOCALAPPDATA%\foxhound\streamline-sdk-v2.14.16` and sets the folder. On any failure the
+   partial files are deleted, and nothing downloaded is run. That button is the only time the launcher goes
+   online. If you have the SDK already, press **Change...** and choose its folder (or its `bin\x64`, which holds
    `sl.interposer.dll`). A folder named `streamline` beside `Foxhound.exe` is found without asking. No other
    DLL is needed.
 
@@ -201,7 +206,8 @@ From playing on a 32 GB PC:
    room whose maximum brings RAM and page file to 52 GB or more (20,480 MB with 32 GB of RAM); restart Windows.
    The launcher's checklist and `scripts\setup.ps1 -Check` say what is set now.
 2. **DLSS and Frame Generation are greyed out:** the launcher does not know where NVIDIA's Streamline SDK is. Run
-   `scripts\setup.ps1 -SkipBuild` (it downloads and checks it after you accept NVIDIA's licence) or point the
+   `scripts\setup.ps1 -SkipBuild` or press **Download from NVIDIA...** in the launcher (both download and check it
+   after you accept NVIDIA's licence), or point the
    launcher's **Streamline folder** row at the unpacked `bin\x64`. Frame Generation also needs an RTX 40 or later and
    hardware-accelerated GPU scheduling. `victory.exe upscaler-check --device` tests DLSS without the game.
 3. **Buildings vanish, textures stay blurry, the frame rate drops by a fifth after a while:** too little RAM free,

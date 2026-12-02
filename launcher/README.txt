@@ -13,9 +13,10 @@ What you need
   SSD for the title's files.
 - 12 GB of video memory for the Series X profile at 1440p. Less: choose the
   Series S profile ("1080p class").
-- Only for DLSS: NVIDIA's Streamline SDK, downloaded by you from NVIDIA
+- Only for DLSS: NVIDIA's Streamline SDK, downloaded from NVIDIA
   (github.com/NVIDIA-RTX/Streamline, a release .zip; its licence does not let
-  it be shipped here).
+  it be shipped here). The launcher's "Download from NVIDIA..." button fetches
+  and checks it once you accept NVIDIA's licence.
 
 Tested on one PC only: RTX 4070 SUPER 12 GB, Ryzen 7 7800X3D, 32 GB RAM,
 Windows 11, 1440p, Series X profile, DLSS Quality.
