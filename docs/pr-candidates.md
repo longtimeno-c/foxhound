@@ -1,0 +1,137 @@
+# Upstream PR candidates behind switches
+
+Four open PRs from readmet3xt-lab/foxhound were triaged as "needs game testing before deciding". Each one is
+ported onto main behind a new switch that is **off by default**, so it can be A/B-tested with the game without a
+rebuild. With the switch off, the code does exactly what it did before the port. Each commit names its PR in an
+`Upstream:` line and credits the PR's author.
+
+Before porting, each PR's full diff was read. None of them adds network access, downloads, process execution,
+registry writes, DLL loads, binaries, encoded data, or changes to build scripts, CI or `.cargo`. #358 patches the
+title's code in memory. It is the same kind of runtime patch as the existing 1440p patch: it checks the stock bytes
+first, and the image file on disk is not changed.
+
+| PR | Switch | Commit subject |
+|---|---|---|
+| #404 | `VICTORY_CARD_REC=1` | perf(card_steps): overlap D3D12 command recording onto background thread |
+| #287 | `VICTORY_TEXTURE_BLIND_ONCE=1` | GPU: deduplicate unchanged guarded texture blind hashes within a frame |
+| #358 | `VICTORY_LEGACY_UI_1440P=1` | Fix HUD and menu scaling in the Series X 1440p profile |
+| #337 | `VICTORY_PRELUDES_WIDE=1` | perf(host): record state and upload preludes in parallel across lists |
+
+## #404: card-steps list recorded on a thread of its own (`VICTORY_CARD_REC=1`)
+
+**What it does:** with steps done on the card (`VICTORY_CARD_STEPS` > 0), a submission gets a list of ours in
+front of it: copies into a buffer between, then out of it. The switch moves that list's D3D12 recording (copies,
+barriers, `Close`) to a new thread, `victory-card-rec`. Everything that decides what the list does still runs on the
+submitting thread: the steps, their places, the refreshes and the declared writes. Where the list waits for the
+recording:
+- a published submission (`VICTORY_SUBMIT_SPLIT`) waits on the sender, after its preludes (`VICTORY_PREP_SPLIT`) and
+  slots, just before `ExecuteCommandLists`;
+- any other submission waits on the submitting thread, before the heaps' records.
+
+`Taken::landed` and `Drop` also wait, so the list and its buffers are never recycled or freed while being recorded.
+
+**Changes from the PR:**
+- **The switch.** The PR was always on in release builds and compiled out of diagnostics builds; the port works in
+  both, behind the switch.
+- **`HostList::close` bookkeeping.** The PR's background thread called the raw `Close()` and skipped the rest of
+  `HostList::close`. The port records a list aside only when `HostList::close_bare` says that close would record
+  nothing else: no held indirect executions, twins, texture copy-backs, scratch or budget barriers, coming
+  refreshes, or timestamps. Any other list is recorded and closed on the submitting thread, as before, and is
+  counted on the frame line.
+- **The sender waits, not the submitting thread.** For published submissions, the sender does the waiting.
+
+**Claimed gain:** card_steps 5.2 → 3.3 ms and the submitting thread 41.5 → 37.0 ms p50 (p99 74.3 → 63.8 ms), on a
+Ryzen 7 5700X + RTX 3070 at 3440x1440.
+
+**Risk:**
+- Every source and destination buffer is AddRef'd per submission, which is reference-count traffic.
+- One more busy thread on an 8-core CPU.
+- A recording error is reported from the helper thread.
+- It does nothing unless `VICTORY_CARD_STEPS` and the relay are on.
+
+**What to watch in an A/B run:**
+- the `submitting thread` and card-steps parts of the frame line;
+- the new line "lists of steps on the card recorded aside, per frame (VICTORY_CARD_REC)". Its second number counts
+  lists recorded here because their close had work of its own. It should be 0; if it isn't, the switch gains
+  nothing for those lists;
+- any device removal or "did not close" failure.
+
+## #287: one blind hash per texture per frame (`VICTORY_TEXTURE_BLIND_ONCE=1`)
+
+**What it does:** a guarded texture the guard saw no write to is checked by a blind hash: a working-set query plus a
+whole digest. That hash ran at every submission of a frame that used the texture, while the texture was hot or on its
+turn. With the switch it runs at most once per frame while it finds the texture unchanged. A hash that finds a
+change ends the skip.
+- The texture read through the kernel (`no_wait`) also records the result. With the switch off it records nothing,
+  as before.
+- The unit test now also covers the switch-off case.
+
+**Claimed gain:** texture refreshes 20.7 → 10.6 ms and the submitting thread 56.9 → 48.4 ms a frame (median), on a
+Ryzen 7 5700X + RTX 3070, Series X 1440p.
+
+**Risk:** a write the guard misses, made between two submissions of the same frame, shows one frame late. Examples:
+video on in-world screens, ring-buffered video, or textures written through another view of their pages. Triage
+also noted it conflicts with #296 (same function), which is not ported.
+
+**What to watch in an A/B run:**
+- texture refresh time and the submitting thread on the frame line;
+- in-world video screens, the boot logo and loading animations, and cutscenes, for flicker or one-frame-stale
+  pictures.
+
+## #358: legacy interface canvas at 2560x1440 (`VICTORY_LEGACY_UI_1440P=1`)
+
+**What it does:** at 2560x1440 the title laid out its interface for a 3840x2160 canvas, so the HUD was oversized and
+menus overlapped (upstream issue #137). With the switch and the 2560x1440 output (`VICTORY_NATIVE_1440P=1`, or
+`VICTORY_RENDER_1080P=1`):
+- **Image patches.** The SDR mode and the Settings viewport load are left stock. The video settings' copy jumps to
+  57 bytes of code placed in int3 padding. That code does the copy's own store, sets the legacy interface flag,
+  stores the 3840x2160 layout size and the 2560x1440 output size, does the copy's `vzeroupper`, and jumps back.
+- **Interface pool.** It holds two 4K surfaces beside the two output surfaces.
+- **Runner.** It names no `VICTORY_DISPLAY_MODE`.
+- **Frontend viewport fix.** It applies only to the ultrawide output.
+- **Image folder.** The patched image goes to `images/native-1440p-legacy-ui-*`, so switching back and forth doesn't
+  rewrite the cached image.
+
+3440x1440 is patched as before. Before anything is patched, every place is checked against its stock bytes and the
+padding must be all int3, so a different build is refused.
+
+**Claimed gain:** a visual fix. The pause menu fits, confirmed in play on an RTX 5070 Ti at 1440p with DLSS
+Balanced and FG. The PR is ported from VIctory-NVIDIA PR #541.
+
+**Risk:**
+- It writes code into the title's image. The code uses `rax` as scratch at the patched site; per the PR, the title
+  doesn't need `rax` there, but only the PR's play test supports that.
+- About 64 MB more interface pool.
+- It may affect DLSS and the HUD-less picture tagging for Frame Generation.
+- The test against the retail image (`VICTORY_DISPLAY_PROFILE_TEST_IMAGE`) was not run here.
+
+**What to watch in an A/B run:**
+- the HUD size, the pause menu and the Settings preview panels;
+- text sharpness;
+- DLSS and Frame Generation, including HUD ghosting under FG;
+- the `display` line at start-up.
+
+## #337: preludes recorded side by side (`VICTORY_PRELUDES_WIDE=1`)
+
+**What it does:** main already splits `HostList::prelude` into two parts for `VICTORY_PREP_SPLIT`. Working out what
+each prelude does stays on the submitting thread, in the lists' order. Recording is a `PreludeRecording`. The PR's
+own plan/record split would duplicate that, so only its idea of recording in parallel is ported. With the switch,
+the recordings are collected and recorded side by side on the helper threads (`shadow::wide_each`):
+- by the submitting thread, after the lists' steps;
+- or, with `VICTORY_PREP_SPLIT=1`, by the sender.
+
+A prelude named twice in one submission is recorded twice, in order. To keep that order, the recordings go in rounds
+in which no allocator stands twice.
+
+**Claimed gain:** list_steps −1.5 ms and the submitting thread −1.4 ms a frame (median), on a Ryzen 7 5700X + RTX
+3070 with `VICTORY_WIDE_THREADS=8`.
+
+**Risk:**
+- On the sender, the helper threads may be busy with the next submission's refreshes, so the rounds wait for them.
+- More threads calling into the driver at once.
+
+**What to watch in an A/B run:**
+- "the lists' preludes per frame". Its ms is summed CPU time.
+- The new line "the lists' preludes side by side per frame (VICTORY_PRELUDES_WIDE)". Its ms is wall time.
+- The submitting thread, and the sender's time.
+- Test it both with and without `VICTORY_PREP_SPLIT=1`.
