@@ -131,6 +131,8 @@ fn ordered_pieces_hold_the_same_bytes() {
 /// later one, brought all of it, and is forgotten when that flight is done.
 #[test]
 fn only_what_a_fetch_behind_the_flight_brought_is_left_out() {
+    // The journal and guards are the process's: one test at a time with watch's.
+    let _one = crate::watch::one_at_a_time();
     let mut had = Had::default();
     had.fetched(7, [(1, BLOCK, BLOCK), (2, 0x100, 0x200)].into_iter());
     assert!(had.holds(6, (1, BLOCK, BLOCK)) && had.holds(7, (1, BLOCK + 64, 128)));
@@ -148,6 +150,8 @@ fn only_what_a_fetch_behind_the_flight_brought_is_left_out() {
 /// out, wherever it begins and ends.
 #[test]
 fn a_piece_lands_what_the_card_wrote_in_its_parts() {
+    // The journal and guards are the process's: one test at a time with watch's.
+    let _one = crate::watch::one_at_a_time();
     assert!(crate::safecopy::on());
     let title = Title::new(2 * BLOCK);
     let mut random = Random(5);
@@ -218,6 +222,8 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
 /// takes the card's bytes (`take`) or not.
 #[test]
 fn a_piece_waits_for_a_change_of_mapping() {
+    // The journal and guards are the process's: one test at a time with watch's.
+    let _one = crate::watch::one_at_a_time();
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
     assert!(crate::safecopy::on());
     // SAFETY: a reservation of ours, nothing of it committed.
@@ -257,6 +263,8 @@ fn a_piece_waits_for_a_change_of_mapping() {
 /// last of it (no note is lost).
 #[test]
 fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
+    // The journal and guards are the process's: one test at a time with watch's.
+    let _one = crate::watch::one_at_a_time();
     assert!(crate::safecopy::on());
     const BLOCKS: usize = 24;
     const LEN: usize = BLOCKS * BLOCK;

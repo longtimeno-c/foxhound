@@ -2602,6 +2602,8 @@ mod wide_tests {
     /// title memory and ranges that start and end anywhere.
     #[test]
     fn pieces_found_wide_are_those_found_one_by_one() {
+        // Watch's state is the process's: one test at a time with watch's.
+        let _one = crate::watch::one_at_a_time();
         let len = 5 * WIDE_JOB / 2 + 777;
         let old: Vec<u8> = (0..len).map(|i| (i * 7 + i / 513) as u8).collect();
         let mut now = old.clone();
@@ -3272,6 +3274,8 @@ mod merge_tests {
     /// changes a mapping; a page that stays away loses it, and nothing else.
     #[test]
     fn a_put_waits_for_a_change_of_mapping() {
+        // Watch's state is the process's: one test at a time with watch's.
+        let _one = crate::watch::one_at_a_time();
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -3502,6 +3506,8 @@ mod piece_tests {
     /// cuts (at multiples of 64 KiB of title memory).
     #[test]
     fn pieces_cover_the_copy_as_the_compare_cuts_it() {
+        // Watch's state is the process's: one test at a time with watch's.
+        let _one = crate::watch::one_at_a_time();
         for start in [0usize, 1, 4096, PIECE - 1, PIECE, PIECE + 77, 5 * PIECE + 12345] {
             for len in [1usize, 100, PIECE - 1, PIECE, PIECE + 1, 3 * PIECE + 500] {
                 let count = pieces_of(start, 0, len).end;
@@ -3685,6 +3691,8 @@ mod stale_tests {
 
     #[test]
     fn pages_never_taken_are_stale_written_or_not() {
+        // Watch's state is the process's: one test at a time with watch's.
+        let _one = crate::watch::one_at_a_time();
         let base = 0x100;
         let copied = [5, 0, 5, 5];
         let at = |page: usize| page * PAGE;
@@ -5852,6 +5860,8 @@ mod land_tests {
     /// behind the fetch, or have not gone up, left out.
     #[test]
     fn pieces_land_as_the_merge_one_by_one_lands_them() {
+        // Watch's state is the process's: one test at a time with watch's.
+        let _one = crate::watch::one_at_a_time();
         assert!(crate::safecopy::on());
         const LEN: usize = 3 * PIECE;
         let mut seed = 0x1234_5678_9abcu64;
