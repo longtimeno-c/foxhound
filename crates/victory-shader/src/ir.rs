@@ -758,6 +758,30 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// `VICTORY_EXEC_LANE_GUARD=1` (off by default; read once; upstream #301 by Yoshi-233, taken
+/// upstream on by default in 0.8.3): [`without_skips`] keeps the empty-EXEC skip in front of a
+/// loop whose exit depends on a value read from an inactive vector lane, or on a VCC that a
+/// vector comparison with EXEC empty cleared. Without the skip such a loop can turn until the
+/// translated loop bound or the watchdog ends it: a GPU hang on 32-lane hosts (NVIDIA). The
+/// narrower form of upstream #70, which broke five programs: those five translate byte for
+/// byte as without it, and six compute programs translate differently (all pass validation
+/// and pipeline creation on an RTX 4070 Ti SUPER and 5070 Ti; not looked at in play yet).
+/// Part of the translation: the shader cache keys on it (`victory-gpu`'s `shader_cache`).
+pub fn exec_lane_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EXEC_LANE_GUARD_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXEC_LANE_GUARD").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`exec_lane_guard`] for the tests of one thread.
+    static EXEC_LANE_GUARD_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -993,6 +1017,167 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         }
         false
     };
+    // `VICTORY_EXEC_LANE_GUARD=1` ([`exec_lane_guard`]; upstream #301 by Yoshi-233): the same
+    // question asked more widely. With EXEC empty, a loop may also test a counter read from an
+    // inactive vector lane; its exit then depends on a value the original program would never
+    // have read. That value is followed through scalar operations and phis, and a cycle through
+    // decided branches or branches that depend on it keeps the skip. VCC branches are decided
+    // where a vector comparison with EXEC empty cleared the mask. An ordinary undecided branch
+    // starts a fresh search on either side, so ordinary scalar loops lose their skip as before.
+    let stalls_lane = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
+        #[derive(Clone, Copy, Hash, PartialEq, Eq)]
+        enum Fact {
+            EmptyMask,
+            Scc(bool),
+            FromInactiveLane,
+        }
+        type Facts = std::collections::BTreeMap<Value, Fact>;
+        // (block, the block come from, what is known on the way in)
+        type State = (usize, usize, Facts);
+        let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
+        let empty_mask = |inst: &Inst, facts: &Facts, low: u8| {
+            let mut dwords = inst.reads.iter()
+                .filter(|r| matches!(r.0, Reg::S(c) if c == low || c == low + 1)).peekable();
+            dwords.peek().is_some() && dwords.all(|r| facts.get(&r.1) == Some(&Fact::EmptyMask))
+        };
+        let reads_lane_value = |inst: &Inst, facts: &Facts| {
+            inst.reads.iter().any(|r| facts.get(&r.1) == Some(&Fact::FromInactiveLane))
+        };
+        let Some(branch) = p.blocks[b].insts.last() else {
+            return false;
+        };
+        let mut facts: Facts = Default::default();
+        facts.extend(branch.reads.iter().filter(|r| exec(r)).map(|r| (r.1, Fact::EmptyMask)));
+        if facts.is_empty() {
+            return false;
+        }
+        // The successors still inside the region, and whether their edges count towards a stall.
+        let step = |(x, from, mut facts): State| -> (bool, Vec<State>) {
+            let block = &p.blocks[x];
+            let at = block.preds.iter().position(|&q| q == from);
+            let merged: Vec<_> = block
+                .phis
+                .iter()
+                .map(|phi| {
+                    let incoming = at.and_then(|i| phi.args.get(i)).and_then(|v| facts.get(v));
+                    (phi.value, incoming.copied())
+                })
+                .collect();
+            let set = |facts: &mut Facts, v: Value, fact: Option<Fact>| {
+                if let Some(fact) = fact {
+                    facts.insert(v, fact);
+                } else {
+                    facts.remove(&v);
+                }
+            };
+            for (v, fact) in merged {
+                set(&mut facts, v, fact);
+            }
+            for inst in &block.insts {
+                let name = inst.name();
+                let none = empty_mask(inst, &facts, EXEC);
+                let reads_inactive_lane = none
+                    && matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")
+                    && inst.reads.iter().any(|r| matches!(r.0, Reg::V(_)));
+                let mut known = vec![None; inst.writes.len()];
+                if matches!(name, "s_mov_b32" | "s_mov_b64")
+                    && inst.reads.len() == inst.writes.len()
+                    && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
+                {
+                    for (dest, r) in known.iter_mut().zip(&inst.reads) {
+                        *dest = facts.get(&r.1).copied();
+                    }
+                } else if none && name.contains("saveexec") {
+                    // (the old EXEC is saved; `and` and `andn1` keep lanes of it only)
+                    let narrows = name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
+                    for (dest, w) in known.iter_mut().zip(&inst.writes) {
+                        *dest = match w.0 {
+                            Reg::S(_) if exec(w) => narrows.then_some(Fact::EmptyMask),
+                            Reg::S(_) => Some(Fact::EmptyMask),
+                            Reg::Scc => narrows.then_some(Fact::Scc(false)),
+                            _ => None,
+                        };
+                    }
+                } else if none && name.starts_with("v_cmp") {
+                    known.fill(Some(Fact::EmptyMask));
+                } else if reads_inactive_lane || reads_lane_value(inst, &facts) {
+                    for (dest, w) in known.iter_mut().zip(&inst.writes) {
+                        if matches!(w.0, Reg::S(_) | Reg::Scc) {
+                            *dest = Some(Fact::FromInactiveLane);
+                        }
+                    }
+                }
+                for (fact, w) in known.into_iter().zip(&inst.writes) {
+                    set(&mut facts, w.1, fact);
+                }
+            }
+            let on = |t: usize, facts: Facts| (t != target && inside[t]).then_some((t, x, facts));
+            match block.exit {
+                Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
+                Exit::Branch { taken, not_taken } => {
+                    let branch = block.insts.last();
+                    let decided = branch.and_then(|last| match last.name() {
+                        "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
+                        "s_cbranch_execnz" => empty_mask(last, &facts, EXEC).then_some(not_taken),
+                        "s_cbranch_vccz" => empty_mask(last, &facts, VCC).then_some(taken),
+                        "s_cbranch_vccnz" => empty_mask(last, &facts, VCC).then_some(not_taken),
+                        name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => last
+                            .read(Reg::Scc)
+                            .and_then(|v| match facts.get(&v) {
+                                Some(Fact::Scc(s)) => {
+                                    Some(if *s == (name == "s_cbranch_scc1") { taken } else { not_taken })
+                                }
+                                _ => None,
+                            }),
+                        _ => None,
+                    });
+                    match decided {
+                        Some(t) => (true, on(t, facts).into_iter().collect()),
+                        None => (
+                            branch.is_some_and(|last| reads_lane_value(last, &facts)),
+                            on(taken, facts.clone()).into_iter().chain(on(not_taken, facts)).collect(),
+                        ),
+                    }
+                }
+                Exit::End | Exit::Indirect => (false, Vec::new()),
+            }
+        };
+        // Visit an ordinary undecided branch's successors as fresh roots. It can lead to a
+        // stall, but a loop through that branch alone does not establish one.
+        let mut roots = vec![(first, b, facts)];
+        let mut visiting = HashSet::new();
+        let mut finished = HashSet::new();
+        let mut work = Vec::new();
+        let mut budget = 20_000u32;
+        while let Some(root) = roots.pop() {
+            work.push((root, false));
+            while let Some((state, leaving)) = work.pop() {
+                if leaving {
+                    visiting.remove(&state);
+                    finished.insert(state);
+                    continue;
+                }
+                if finished.contains(&state) {
+                    continue;
+                }
+                if !visiting.insert(state.clone()) {
+                    return true;
+                }
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                let (counts_towards_cycle, next) = step(state.clone());
+                work.push((state, true));
+                if counts_towards_cycle {
+                    work.extend(next.into_iter().map(|s| (s, false)));
+                } else {
+                    roots.extend(next);
+                }
+            }
+        }
+        false
+    };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
@@ -1041,7 +1226,12 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
-        if stalls(b, target, first, &inside) {
+        let stalls_here = if exec_lane_guard() {
+            stalls_lane(b, target, first, &inside)
+        } else {
+            stalls(b, target, first, &inside)
+        };
+        if stalls_here {
             if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
                 eprintln!(
                     "WAVE64-SKIP kept at {:#x}: a loop behind it does not end with no lane left",
@@ -1927,6 +2117,62 @@ mod tests {
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
         assert!(without_skips(&idle, false).is_none());
         assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+    }
+
+    /// Upstream #301's two tests, with `VICTORY_EXEC_LANE_GUARD` on; the first also without it.
+    #[test]
+    fn empty_exec_keeps_a_loop_guard_when_an_inactive_lane_supplies_its_counter() {
+        let read_lane = 0x7E0C_0500; // v_readfirstlane_b32 s6, v0
+        let set_five = 0xBE86_0385; // s_mov_b32 s6, 5
+        // The lane read decides a forward branch, but neither path uses it in the loop.
+        let forward = [
+            read_lane,
+            0xBF03_0006, // s_cmp_ge_i32 s6, s0
+            0xBF84_0001, // s_cbranch_scc0 to the reset
+            0x7E02_0200, // v_mov_b32 v1, s0
+            set_five,
+        ];
+        let counter_loop = |prefix: &[u32]| {
+            let mut body = prefix.to_vec();
+            body.extend([
+                0x8106_8106, // s_add_i32 s6, s6, 1
+                0xBF03_0006, // s_cmp_ge_i32 s6, s0
+                0xBF84_FFFD, // s_cbranch_scc0 to the increment
+            ]);
+            skip(&body, &[])
+        };
+        for deep in [false, true] {
+            with_exec_lane_guard(true, || {
+                assert!(without_skips(&counter_loop(&[read_lane]), deep).is_none());
+                for prefix in [&[set_five][..], &[read_lane, set_five], &forward] {
+                    assert_eq!(skips(&without_skips(&counter_loop(prefix), deep).expect("ordinary scalar loop")), 0);
+                }
+            });
+            // Without the switch, as before: the skip goes.
+            with_exec_lane_guard(false, || {
+                assert_eq!(skips(&without_skips(&counter_loop(&[read_lane]), deep).expect("left out")), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn empty_exec_decides_a_loop_branch_on_a_vector_comparison() {
+        let cmp = 0x7D88_0000; // v_cmp_gt_u32 vcc, s0, v0
+        let until_any = skip(&[cmp, 0xBF86_FFFE], &[]); // s_cbranch_vccz to the compare
+        let while_any = skip(&[cmp, 0xBF87_FFFE], &[]); // s_cbranch_vccnz to the compare
+        for deep in [false, true] {
+            with_exec_lane_guard(true, || {
+                assert!(without_skips(&until_any, deep).is_none());
+                assert_eq!(skips(&without_skips(&while_any, deep).expect("no active lane can match")), 0);
+            });
+        }
+    }
+
+    /// Runs `f` with [`exec_lane_guard`] set to `on` on this thread.
+    fn with_exec_lane_guard(on: bool, f: impl FnOnce()) {
+        EXEC_LANE_GUARD_FOR_TESTS.with(|c| c.set(Some(on)));
+        f();
+        EXEC_LANE_GUARD_FOR_TESTS.with(|c| c.set(None));
     }
 
     #[test]

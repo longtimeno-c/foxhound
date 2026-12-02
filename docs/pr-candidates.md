@@ -19,6 +19,7 @@ first, and the image file on disk is not changed.
 | #378 | `VICTORY_FACE_KERNELS=1` | Characters: the head blend-shape kernel made at first use, face kernels without LDS bounds |
 | #322 | `VICTORY_SWEEP_AHEAD=1` | Sweep behind the flights by default, and log slow sweeps |
 | #412 | `VICTORY_SKIP_WARM_BAD=1` | victory-gpu: skip known warm-bad.txt pipelines during live compilation |
+| #301 | `VICTORY_EXEC_LANE_GUARD=1` | Keep the empty-EXEC guard on loops that depend on an inactive lane |
 
 ## #404: card-steps list recorded on a thread of its own (`VICTORY_CARD_REC=1`)
 
@@ -235,3 +236,33 @@ counted with the others left out.
 
 **What to watch in an A/B run:** the log's count; if it is 0, the switch does nothing. With some named: crashes or
 hangs on first sight of new places, and what goes missing.
+
+## #301: empty-EXEC skips kept in front of loops that test an inactive lane (`VICTORY_EXEC_LANE_GUARD=1`)
+
+By Yoshi-233. The diff touches `victory-shader/src/ir.rs` only (+131/-78): an analysis in `without_skips` plus two
+tests. No build scripts, network access, process execution, DLL loads or file access. Upstream took it as is in
+0.8.3 (34550bd), on for everyone and without a switch; the PR is closed.
+
+**What it does:** the translator drops a console `s_cbranch_execz` skip when the region it jumps over is safe to run
+with no lane active (on a 32-lane host the region then runs with EXEC empty). It already kept the skip in front of a
+loop whose exit is decided by the empty mask itself. The PR also follows a scalar read from an inactive vector lane
+(`v_readfirstlane`/`v_readlane` with EXEC empty) through scalar operations and phis: a loop whose exit depends on it
+can turn until the translated loop bound or the watchdog ends it, a GPU hang. Such a skip now stays. VCC branches
+are decided too, where a vector comparison with EXEC empty cleared the mask. An ordinary undecided branch starts a
+fresh search on either side, so ordinary scalar loops still lose their skip. It is the narrower form of upstream
+#70, which broke five programs.
+
+**Changes from the PR:** the switch. The old analysis is kept beside the new one, and `without_skips` asks
+`exec_lane_guard()` which to use. The switch is in the shader cache key (`shader_cache.rs`'s list of names). The two
+tests run with the switch on, and the first also checks that with it off the skip goes as before.
+
+**Evidence (upstream):** the five programs #70 broke translate byte for byte as without #70. Six other compute
+programs translate differently; all pass validation and pipeline creation on an RTX 4070 Ti SUPER and two RTX 5070
+cards. The maintainer's `translate --warm` with `VICTORY_HOST_WAVE=32`: "6 hashes asked, 6 found: 5 translated now, 1
+do not translate", as without #70. Not looked at in play.
+
+**Risk:** low. Only the six programs change; a skip kept where none was needed only costs a branch.
+
+**What to watch in an A/B run:** run `victory shaders` and `warm` with the switch set first (it retranslates).
+Then a busy street scene: anything that looks different, and device removals or hangs. The dropped-draws lines
+should not change.

@@ -160,6 +160,8 @@ $presets = [ordered]@{
     'ask-wide'      = @{ VICTORY_ASK_WIDE = '4' }
     # docs/window-refresh.md: the windows' CPU-side pages a refresh copied into kept in the working set, up to 512 MB
     'window-lock'   = @{ VICTORY_WINDOW_LOCK_MB = '512' }
+    # docs/pr-candidates.md (#301): empty-EXEC skips kept in front of loops that test an inactive lane (a hang fix; retranslates)
+    'exec-lane-guard' = @{ VICTORY_EXEC_LANE_GUARD = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

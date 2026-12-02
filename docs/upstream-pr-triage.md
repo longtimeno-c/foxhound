@@ -25,6 +25,12 @@ The five highlighted for game testing:
 
 #409 was opened after this triage and is not covered.
 
+**Status on main since the triage** (2026-12-02; docs/pr-candidates.md has a section per port). Upstream closed
+#301, #336 and #368 on 2026-12-02 and released them in 0.8.3, on by default there. Main takes them behind
+switches that are off by default:
+
+- #301: ported, `VICTORY_EXEC_LANE_GUARD=1` (preset `exec-lane-guard`). In the shader cache key.
+
 The per-PR sections below are the three triage slices as written, apart from their headings. Verdicts there are
 the triage's own ("TAKE", "MAYBE", ...), from before the integration. Where they differ from the table above, the table
 holds: #322 was "TAKE-BEHIND-SWITCH" provided its switch defaulted to off. As submitted it is on by default, so it was

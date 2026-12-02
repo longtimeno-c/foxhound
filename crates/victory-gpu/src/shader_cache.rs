@@ -122,6 +122,9 @@ fn build() -> [u8; 32] {
             // victory-shader's `console_ranges`).
             "VICTORY_NULL_VIEW_SIZE",
             "VICTORY_HDR_CLAMP",
+            // Empty-EXEC skips kept in front of loops that test an inactive
+            // lane (upstream #301, victory-shader's `exec_lane_guard`).
+            "VICTORY_EXEC_LANE_GUARD",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
