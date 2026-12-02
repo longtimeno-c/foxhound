@@ -435,10 +435,27 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
+    bound_inner(this);
+}
+
+/// Whether flags that every draw or bind set are read before they are written, so a flag
+/// already set is not written again (`VICTORY_THIN_QUIET_WRITES=1`; off by default: written every
+/// time, as before; upstream f56d6bf, on by default there). An unconditional atomic write takes
+/// the cache line from every other list translator that reads it.
+pub(crate) fn quiet_writes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_QUIET_WRITES").is_some_and(|v| v == "1"))
+}
+
+fn bound_inner(this: This) {
     if this.is_null() {
         return;
     }
     let p = pipeline(this);
+    // (A load first: a pipeline bound before is not written again by every list that binds it.)
+    if quiet_writes() && p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }

@@ -3089,7 +3089,13 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        // (A load first: the line is written once a frame, not by every draw of 8 translators,
+        // `VICTORY_THIN_QUIET_WRITES`.)
+        let first = if crate::pipeline::quiet_writes() && FRAME.load(Ordering::Relaxed) == frame {
+            false
+        } else {
+            FRAME.swap(frame, Ordering::Relaxed) != frame
+        };
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }

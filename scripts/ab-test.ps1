@@ -172,6 +172,8 @@ $presets = [ordered]@{
     'pressure-relative' = @{ VICTORY_PRESSURE_RELATIVE = '1' }
     # docs/upstream-083.md (upstream e10d6b4): the texture pass scans a copy of the queue without its lock (one of upstream 0.8.3's four launcher defaults)
     'queue-snapshot' = @{ VICTORY_QUEUE_SNAPSHOT = '1' }
+    # docs/upstream-083.md (upstream d24e009, a53a646, 16f8d72, f56d6bf): the list translators' global locks and shared writes per draw left out (on by default upstream)
+    'thin-locks'    = @{ VICTORY_THIN_SEEN_FIRST = '1'; VICTORY_THIN_LOOKUPS = '1'; VICTORY_THIN_VIEWS = '1'; VICTORY_THIN_QUIET_WRITES = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

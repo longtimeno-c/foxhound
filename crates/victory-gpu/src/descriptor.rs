@@ -1472,6 +1472,9 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
+                        // (A freed slot given a new view: what threads read of it goes too,
+                        // [`view_at`].)
+                        FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                         self.list[i as usize].0 = view.clone();
                         i
                     }
@@ -1749,6 +1752,8 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    // Before any entry changes, under the write lock ([`view_at`]'s threads read again).
+    FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1765,10 +1770,63 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// Calls of [`forget`] so far: an entry's view and generation change only there (a slot is
+/// freed, its generation moved on, and only a freed slot is given a new view), so what a thread
+/// read of the table stays right while this is unchanged. Bumped under the table's write lock,
+/// before any entry changes.
+static FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether [`view_at`] answers from what this thread read of the table before, while no entry
+/// has changed since ([`FORGOTTEN`]), without [`VIEWS`]' read lock (`VICTORY_THIN_VIEWS=1`;
+/// off by default: the lock at every lookup, as before; upstream 16f8d72 and 3932299, on by
+/// default there). The list translators look up every slot every draw reads through a table,
+/// and the read lock's shared word moved between their cores at each.
+fn quick_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_VIEWS").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// What [`view_at`] read on this thread: `FORGOTTEN` then, and entry `(i, generation)`'s
+    /// view (or none).
+    static VIEWS_SEEN: std::cell::RefCell<(u64, std::collections::HashMap<(u32, u32), Option<View>>)> =
+        std::cell::RefCell::new((0, std::collections::HashMap::new()));
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
+        0 if quick_views() => {
+            use std::sync::atomic::Ordering::Acquire;
+            let now = FORGOTTEN.load(Acquire);
+            let known = VIEWS_SEEN.with_borrow(|(at, seen)| if *at == now { seen.get(&(i, generation)).cloned() } else { None });
+            if let Some(found) = known {
+                return found;
+            }
+            let found = {
+                let views = views_read();
+                // (Under the read lock no `forget` runs, so `now` read again here is the table's.)
+                let now = FORGOTTEN.load(Acquire);
+                let entry = views.list.get(i as usize);
+                let found = entry.and_then(|(view, current)| (*current == generation).then(|| view.clone()));
+                // (An entry past the table's end can be added by a push, which does not move
+                // `FORGOTTEN`: that "none" is not kept. A generation that is not the entry's can
+                // become its own only through `forget`, which does.)
+                (now, found, entry.is_some())
+            };
+            if !found.2 {
+                return found.1;
+            }
+            VIEWS_SEEN.with_borrow_mut(|(at, seen)| {
+                if *at != found.0 || seen.len() >= 1 << 16 {
+                    seen.clear();
+                    *at = found.0;
+                }
+                seen.insert((i, generation), found.1.clone());
+            });
+            found.1
+        }
         0 => {
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
