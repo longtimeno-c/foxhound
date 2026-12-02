@@ -31,6 +31,9 @@ switches that are off by default:
 
 - #301: ported, `VICTORY_EXEC_LANE_GUARD=1` (preset `exec-lane-guard`). In the shader cache key.
 - #336: ported, `VICTORY_NEUTRAL_PENDING=1` (preset `neutral-pending`; upstream's same-named switch is on unless `=0`).
+- #368: ported, `VICTORY_AMBIENT_MISS_DEPTH=frame` (preset `miss-depth-frame`). Upstream's state transition was already
+  on main as `VICTORY_AMBIENT_DEPTH_STATE=1` and is applied to the Miss pass with the switch. No overlap with
+  `VICTORY_CUBE_ARRAYS` (probe cube arrays in translation, a different path).
 
 The per-PR sections below are the three triage slices as written, apart from their headings. Verdicts there are
 the triage's own ("TAKE", "MAYBE", ...), from before the integration. Where they differ from the table above, the table

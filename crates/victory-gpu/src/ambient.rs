@@ -259,6 +259,26 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// `VICTORY_AMBIENT_MISS_DEPTH=frame` (off by default; read once; upstream #368
+/// by MarcyMarbles, on upstream from 0.8.3 unless `=usual`): the reflections'
+/// stand-in (Miss) reads the depth plane of the frame's depth-stencil target
+/// where the frame's table has it, before the place the miss program names, and
+/// that depth is put in a readable state first (as [`depth_state`] does, which
+/// upstream added to the PR).
+///
+/// In play on the Series S profile (a capture of 2026-12-01, an interior by
+/// day, RTX 5080) the program's own place held a depth-stencil texture of the
+/// picture's size that nothing in the frame wrote: all zeros, so every point
+/// was "sky", the stand-in changed nothing, and floors, table tops and glass
+/// reflected the sky's light as a white-blue grain. The depth-stencil target's
+/// depth plane was in the same table (place 752) and held the picture's depth.
+/// Only with `VICTORY_AMBIENT_SPECULAR` (the stand-in runs). Not the same fix as
+/// `VICTORY_CUBE_ARRAYS` (the reflection probes' cube arrays, a translation fix).
+pub(crate) fn miss_frame_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_AMBIENT_MISS_DEPTH").is_ok_and(|v| v.trim() == "frame"))
+}
+
 /// `VICTORY_AMBIENT_DEPTH_STATE=1` (off by default; after Leila patch 0023,
 /// tshadofr/Leila): the passes' depth range is volatile, and the depth the
 /// Resolve and Miss stand-ins read is put in a shader resource state before

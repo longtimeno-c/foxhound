@@ -21,6 +21,7 @@ first, and the image file on disk is not changed.
 | #412 | `VICTORY_SKIP_WARM_BAD=1` | victory-gpu: skip known warm-bad.txt pipelines during live compilation |
 | #301 | `VICTORY_EXEC_LANE_GUARD=1` | Keep the empty-EXEC guard on loops that depend on an inactive lane |
 | #336 | `VICTORY_NEUTRAL_PENDING=1` | Use neutral views for pending compressed textures |
+| #368 | `VICTORY_AMBIENT_MISS_DEPTH=frame` | Reflections stand-in: the frame's depth plane before the miss program's own place |
 
 ## #404: card-steps list recorded on a thread of its own (`VICTORY_CARD_REC=1`)
 
@@ -292,3 +293,39 @@ instead of a green one is the worst visible change.
 
 **What to watch in an A/B run:** green flashes on textures while new areas stream in, in `base` first. If `base`
 shows none, the switch has nothing to fix on this PC. Frame times should not change.
+
+## #368: the reflections stand-in reads the frame's depth plane first (`VICTORY_AMBIENT_MISS_DEPTH=frame`)
+
+By MarcyMarbles. The diff touches `victory-gpu/src/ambient.rs` (a switch) and `draw.rs` (+73/-51). No build
+scripts, network access, process execution, DLL loads or file access. Upstream took it in 0.8.3 (f7d88a9), on by
+default there unless `VICTORY_AMBIENT_MISS_DEPTH=usual`, and added a state transition in its review (1799b4c,
+b706437); the PR is closed.
+
+**What it does:** the reflections' stand-in (the Miss pass, which runs with `VICTORY_AMBIENT_SPECULAR=1`) needs the
+picture's depth. In a Series S capture (an interior by day, RTX 5080) the place the miss program names held a
+depth-stencil texture nothing in the frame wrote: all zeros, so every point counted as sky and glossy floors, table
+tops and glass reflected the sky's light as a white-blue grain. The depth-stencil target's depth plane is in the
+frame's table (place 752), where main's fallback for the first cutscenes already looks. With the switch it is
+looked for first; the program's own place and the other fallbacks follow as before.
+
+**Changes from the PR:**
+- **The switch**, off by default: `=frame` turns it on (upstream: on unless `=usual`).
+- **The state transition** upstream added: the depth plane may still be in its depth-write state when the compute
+  pass reads it. Main already had it as `VICTORY_AMBIENT_DEPTH_STATE=1` (Leila 0023, docs/leila-ports.md), with
+  the same rule (depth read plus shader resource for a depth target, shader resource alone otherwise). With
+  `MISS_DEPTH=frame` it is done for the Miss pass even when `AMBIENT_DEPTH_STATE` is off.
+- The fallback scan moved into a closure `frame_depth`, unchanged, as in the PR; it still records what it finds for
+  `AMBIENT_DEPTH_STATE`.
+
+**Overlap with `VICTORY_CUBE_ARRAYS`:** none in code. `CUBE_ARRAYS` (ReVIctory f60e7a7) fixes how translated shaders
+read the reflection probes' cube arrays; #368 picks the depth the ray-traced reflections' stand-in reads. Both
+change reflections, so judge each against `base` alone before running them together.
+
+**Evidence (upstream):** `victory replay` of a capture, Series S profile: the grain was gone. The Series X profile
+and the pushed branch were not re-played.
+
+**Risk:** low. If the frame's depth plane is not the picture's in some scene, the stand-in reflects the wrong depth
+there.
+
+**What to watch in an A/B run:** indoor glossy surfaces by day (floors, table tops, glass) for the white-blue grain,
+and the "reflections stand-in" log lines. Run on the Series X profile, which upstream did not test.
