@@ -56,6 +56,21 @@ you play: for about a minute each the picture runs at a few frames a second and 
 Every pipeline is written down; from the second start on the launcher compiles them all on the loading screen.
 The list cannot be shipped: it is made from your copy of the title.
 
+**Tips from playing on a 32 GB PC:**
+
+- **Leave RAM free.** The game process holds about 25–27 GB. Close browsers, Discord, and compilers or other big
+  programs before you play. With under about 1 GB of RAM free, Windows pages the game's memory out. Buildings
+  then vanish, textures stay blurry or flicker, and the frame rate drops by about a fifth; that was measured with
+  0.85 GB free against 5 GB free.
+- **Quit with Alt+F4, F1 → Quit, or the launcher's "Stop the game".** These save the pipeline list. Ending the
+  process from Task Manager loses most of it, and the next start compiles again.
+- **DLSS Performance** stops the card from running short of VRAM on 12 GB; Balanced looks sharper. Choose by eye.
+- **Saves** are in `%LOCALAPPDATA%\victory\data\<title id>\saves\`, and launcher Profile 2 keeps its own in
+  `data-profile2`. Back the folder up before you try anything. A save is encrypted and must be copied whole, never
+  edited. It isn't tied to a user: every install files saves under the same user id, so a whole container folder
+  (`SARC00NN~<hash>`) from the same game build can be copied into Profile 2's matching folder and loaded from the
+  game's own menu.
+
 ### Build it yourself instead
 
 You need about 30 minutes and 10 GB of free disk space.
@@ -470,7 +485,8 @@ development:
 Full screen: start the game, then run `.\scripts\fullscreen.ps1` in another window (borderless, the size of the
 monitor the game is on).
 
-Logs go to `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`. Close the game window to quit.
+Logs go to `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`. Quit with Alt+F4 (or close the game
+window, or F1 → Quit): the clean path saves the pipeline list.
 
 ### Shaders and pipelines
 
