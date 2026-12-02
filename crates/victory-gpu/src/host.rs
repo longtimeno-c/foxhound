@@ -8471,9 +8471,7 @@ impl HostList {
         let calls = self.title_calls();
         let recorded = calls.saturating_sub(self.since.swap(calls, Ordering::Relaxed));
         let before = self.peak.fetch_max(recorded, Ordering::Relaxed);
-        if recorded > before {
-            crate::lean::allocator_grew(recorded - before);
-        }
+        crate::lean::allocator_recorded(recorded, before);
     }
 
     /// Something changed in this list that bringing a draw's textures and

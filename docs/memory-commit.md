@@ -91,7 +91,7 @@ of windows, 1.6 GB of it ever asked for).
 
 ## Host-side cuts (round 2, after the first play session)
 
-The first play session (2026-12-02, `%LOCALAPPDATA%oxhound\sessions61202-first-play\`) ran at 9-10 GB private
+The first play session (2026-12-02, `%LOCALAPPDATA%\foxhound\sessions\20261202-first-play\`) ran at 9-10 GB private
 in the menus and 26-30 GB once play began (20 GB of it in memory), with the PC at 49 GB of its 56 GB commit limit
 and 0.5 GB of RAM free. Its one pressure line said `buffer_mirror_span_mib=2116`, `spare_scratch_mib=127`,
 `texture_staging_mib=83`. The release build said nothing else about host memory, so the code was read for what
@@ -148,6 +148,111 @@ minute. Shadow buffers carded to the card's memory count in "host copies" too, s
    move by more than the noise (5 %). If p99 rises, try the cuts one at a time to find which.
 4. Each switch's "let go since the start" count should keep rising slowly; if it climbs by hundreds a minute,
    the scene keeps needing what is let go: raise N.
+
+## Second session: where the 22 GB sits (round 3)
+
+The second play session (2026-12-02, `%LOCALAPPDATA%\foxhound\sessions\20261202-second-play\`, about six minutes
+of play with `VICTORY_RAM_LINE=1`) read, once a minute in play:
+
+| Figure | Menu | Play |
+|---|---|---|
+| process private (in memory) | 9.7 GB (4.9) | 26.9-27.5 GB (21.4-22.1) |
+| the PC's commit of its limit; RAM free | 31.3 of 57.3 GB; 16.6 GB | 48.3-49.4 of 57.3 GB; 1.1-1.9 GB |
+| host lists alive (idle); preludes (kept) | 687 (1-25); 13 (4) | 1,438-1,501 (106-252); 159-185 (32-84) |
+| allocators grown for, title calls a list | 4-6 | 710 rising to 1,728 |
+| scratch chunks; texture staging | 128-148 MB; 7-36 MB | 78-257 MB; 47-54 MB |
+| host copies (windows outside buffers) | 178 MB (1 window, 4 MB) | 4.3-4.9 GB (801-932 windows, 3.3-3.9 GB) |
+| private beyond what the line names | 9.3-10.7 GB | 21.8-22.8 GB |
+
+- Private went from 12.5 to 22.2 GB in the seven seconds the world was first drawn (`samples.csv`, 01:19:03 to
+  01:19:10), and the PC's commit by 12 GB: one event, not a slow leak. From then on it stayed flat at 26-27.5 GB.
+- When the process ended, the PC's commit fell by 33 GB against 26.5 GB of private: some 6.5 GB of the process's
+  commit is not private. That is the title's physical pages (pagefile-backed sections, about 6.1 GiB): they are
+  in the PC's commit but not in the process's private bytes, and so not in the 21.8 GB.
+- Per frame in play, 210 lists were recorded with 24,000-77,000 title calls between them (`VICTORY_THIN`'s line):
+  115-350 calls a recording on average, against allocators grown for 1,728 on average. That is the single
+  stack's doing: every allocator ends up holding the biggest recording it ever took.
+- "0 of them big" only says that `VICTORY_ALLOCATOR_MATCH` was off: without it nothing goes to the big stack. It
+  does not say the 512-call line is wrong. The split line below counts recordings and allocators by size, so
+  the next session can place the line; 512 stays the default until then (a lower line makes the small
+  allocators smaller but more of them big, and which wins depends on that count).
+- The title is told it uses the whole process's private bytes (`XMemGetWorkingSetStatistics`: `used_mb=8576`
+  of `limit_mb=13824` at start, so some 27 GB of 13.8 in play). If it trims its streaming by that figure, our
+  own host memory makes it think it is over budget. Not changed here (io's file); worth a look.
+
+**Measured on this PC without the game** (`lean::tests::where_buffers_are_charged`, RTX 4070): 1 GiB of
+write-back custom buffers (windows, host copies), written, added 1,033 MB of private and 1,030 MB of DXGI's
+non-local use; 1 GiB of upload buffers the same. So every system-memory buffer counts one for one in both.
+256 empty host lists added 214 MB private (0.84 MB each), only 51 MB of it non-local: an allocator's own memory
+is mostly driver heap, outside DXGI's count. One allocator holding 200,000 small copies grew by 19 MB private (11 MB of it non-local), about 100 bytes a
+command, and gave none of it back on its reset, nor when it was released (the driver keeps it). At a few host
+commands a title call, 1,500 allocators grown for 1,728 calls hold some 1.3-2.6 GB.
+
+The old line's 9.7 GB at the menu shows that most of the "beyond" is there before play: the title's heaps,
+the driver's heaps and ours. Play adds some 12.5 GB: the title's world heaps, 800 more host lists and their
+grown allocators, 1,900 pipelines in the driver, and DXGI's other non-local use (6.4-7.7 GB in play against the
+5 GB the line names, at 01:19).
+
+### The split line
+
+With `VICTORY_RAM_LINE=1` (or `VICTORY_MEMORY_MAP=1`) a second line follows the first each minute:
+
+```
+host memory split (VICTORY_RAM_LINE): process private P MB (W MB of it in memory), shared commit S MB;
+the first line named N MB; the title: A XMemVirtualAlloc allocations reserving R MB, H MB committed (private);
+its physical pages G MB committed (sections: the PC's commit, not private); XMemAllocDefault D MB (in our heap);
+our heap (mimalloc, our Rust code) M MB committed of .. MB reserved; the driver's buffers in the PC's memory
+beyond those named (DXGI non-local use U MB, less the named): B MB; host lists and preludes L at 0.84 MB empty:
+F MB; left (the allocators' grown command memory, the driver's and runtime's own heaps, pipelines, other code's
+heaps): X MB. Recordings in the last minute by title calls: <64 .., <256 .., <512 .., <2048 .., <8192 .., 8192+ ..;
+host lists by their allocator's peak: (same classes). Windows of title memory: C MB ever copied into; .. shown
+by a descriptor slot (.. MB), .. held by a list or pass (.. MB), .. asked for without a length (.. MB, root
+views: 4 MiB grid whatever VICTORY_WINDOW_KB says); grid .. KiB
+```
+
+So P = N + H + M + B + F + X: the title's heaps (H), our Rust heap (M, which holds `XMemAllocDefault` and the
+pipeline and shader books), the driver's other system-memory buffers (B), the host lists' floor (F) and what is
+left (X: chiefly the allocators' growth, the driver's own heaps and pipelines). G and S are outside P.
+
+How each is had, all off the frame path, on the line's thread:
+- H: a `VirtualQuery` per stretch of each of the title's `XMemVirtualAlloc` reservations (no working-set questions,
+  unlike the commit books). The reservations are noted at the title's calls while the line or the books are on
+  (`victory-hle` xmem `books_kept`), so the line must be on from the start.
+- G: a counter kept always, an atomic where a physical page is first committed, taken off when its section goes.
+- M: `mi_stats_get` (mimalloc keeps its OS commit in every build; the layout is checked by a test).
+- U: `IDXGIAdapter3::QueryVideoMemoryInfo(NON_LOCAL).CurrentUsage`.
+- P, W, S: `PROCESS_MEMORY_COUNTERS_EX2`.
+- The size classes: three atomics at each host list's reset.
+- The windows: the table under its read lock once (it was a diagnostics-only count).
+
+### What the code shows, and what to cut
+
+| Holder | Size in play | Cut | Expected saving |
+|---|---|---|---|
+| Windows of title memory | 3.3-3.9 GB in 800-930 windows of 4 MiB | `VICTORY_WINDOW_KB=1024` cuts windows asked with a length to a 1 MiB grid; `VICTORY_WINDOW_TAILS=1` starts root views' windows at their ask (they keep the 4 MiB grid otherwise: 513 of 782 windows, 63 % of the bytes, in run 65) | 0.6-0.8 GB from the grid (run 60: 1.6 of 3.3 GB ever asked for), 0.5-1 GB more from tails (run 65: 1,988 of 3,236 MB ever copied); 1.1-1.7 GB together |
+| Idle windows | let go after 2 s unused already, since RAM was under 2 GiB free (`ram_idle_ms`) | none: what stays is shown by a descriptor slot or held by a list; the split line counts those | - |
+| Idle host lists and kept preludes | 106-252 lists and 32-84 preludes idle, each an allocator grown to some 1,700 title calls | `VICTORY_LIST_IDLE_S=30` | 0.3-1 GB (0.84 MB each empty, plus their growth) |
+| Allocators grown to the biggest recording | 1,500 lists x 1,728 calls a list, against 115-350 a recording | `VICTORY_ALLOCATOR_MATCH=1` (512) | 1-3 GB if command memory is some 1 KB a call; the split line's classes say how many are big |
+| Spare scratch chunks | 0-126 MB | `VICTORY_SCRATCH_IDLE_S=30` | under 0.1 GB in play |
+| Five-minute keep of let-go memory | none in play (RAM short: 2 s already) | `VICTORY_RAM_KEEP_S=30` | up to 1-2 GB in the menu and early in a session only |
+| known-shaders.bin read whole, descriptor heaps' CPU copies (1M views x 32 bytes), texture staging | 0.2 GB, 32 MB a heap, 50 MB | none: each under 0.3 GB | - |
+| The title's heaps, the driver's own heaps and pipelines | most of the 22 GB, by the menu's 9.3 GB | the split line names them first; the commit books' "not in memory" says what lazy commit could save | - |
+
+No new switch was added in this round: the evidence points at the windows and the allocators, which have their
+switches already. What was missing was the count to choose between them.
+
+### Next session
+
+Run `ab-test.ps1 -Variants base,ram-lean` (A-B-B-A), with `ram-lean` now:
+
+`VICTORY_RAM_LINE=1 VICTORY_LIST_IDLE_S=30 VICTORY_SCRATCH_IDLE_S=30 VICTORY_ALLOCATOR_MATCH=1 VICTORY_RAM_KEEP_S=30
+VICTORY_WINDOW_KB=1024 VICTORY_WINDOW_TAILS=1`
+
+Expected: 2.5-5 GB less private in play (windows 1.1-1.7, allocators 1.3-3), so the PC at some 44-46 GB of its
+57 GB commit and 4-6 GB of RAM free instead of 1-2. Read in `base`'s split line: H, M, B and X at 5 and 15
+minutes, and the allocator classes. If most recordings are under 256 calls and few allocators are big, try
+`VICTORY_ALLOCATOR_MATCH=256`. If the interface shows wrong vertices or flickers, drop `VICTORY_WINDOW_TAILS`
+first (`window-1m` and `window-tails` presets).
 
 ## Testing with the game
 

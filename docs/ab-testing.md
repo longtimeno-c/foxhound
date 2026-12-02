@@ -95,7 +95,8 @@ and measuring starts at its first frame line plus `--warmup`.
 | `card-unset` / `card-64` / `card-256` | `VICTORY_CARD_BUFFERS_MIN_KB=0` / `64` / `256` | docs/card-buffers.md. 64 is what base has |
 | `memory-map` | `VICTORY_MEMORY_MAP=1` | the title's commit books each minute (any build, see docs/memory-commit.md); the memory map line too in a diagnostics build |
 | `ram-line` / `list-idle` / `scratch-idle` / `alloc-match` / `ram-keep` / `window-1m` | `VICTORY_RAM_LINE=1`, plus `VICTORY_LIST_IDLE_S=30` / `VICTORY_SCRATCH_IDLE_S=30` / `VICTORY_ALLOCATOR_MATCH=1` / `VICTORY_RAM_KEEP_S=30` / `VICTORY_WINDOW_KB=1024` | host memory cuts, one at a time (docs/memory-commit.md, "Host-side cuts"). Compare process commit with `base`, and frame times: they should not move |
-| `ram-lean` | all five cuts above together, with the line | the combined RAM saving; run it against `base` first |
+| `window-tails` | `VICTORY_RAM_LINE=1`, `VICTORY_WINDOW_KB=1024`, `VICTORY_WINDOW_TAILS=1` | windows of title memory on a 1 MiB grid, and root views' windows only from their ask on (docs/memory-commit.md, "Second session"). Watch for wrong vertices or flicker in the interface |
+| `ram-lean` | all the cuts above together (`window-tails` for the windows), with the line | the combined RAM saving; run it against `base` first |
 | `card-rec` | `VICTORY_CARD_REC=1` | upstream PR #404, the card's steps recorded on a thread of their own |
 | `blind-once` | `VICTORY_TEXTURE_BLIND_ONCE=1` | upstream PR #287. A texture may be one frame stale: look for it |
 | `preludes-wide` | `VICTORY_PRELUDES_WIDE=1` | upstream PR #337, the lists' preludes recorded in parallel |

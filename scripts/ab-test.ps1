@@ -88,7 +88,8 @@ $presets = [ordered]@{
     'alloc-match'   = @{ VICTORY_RAM_LINE = '1'; VICTORY_ALLOCATOR_MATCH = '1' }
     'ram-keep'      = @{ VICTORY_RAM_LINE = '1'; VICTORY_RAM_KEEP_S = '30' }
     'window-1m'     = @{ VICTORY_RAM_LINE = '1'; VICTORY_WINDOW_KB = '1024' }
-    'ram-lean'      = @{ VICTORY_RAM_LINE = '1'; VICTORY_LIST_IDLE_S = '30'; VICTORY_SCRATCH_IDLE_S = '30'; VICTORY_ALLOCATOR_MATCH = '1'; VICTORY_RAM_KEEP_S = '30'; VICTORY_WINDOW_KB = '1024' }
+    'window-tails'  = @{ VICTORY_RAM_LINE = '1'; VICTORY_WINDOW_KB = '1024'; VICTORY_WINDOW_TAILS = '1' }
+    'ram-lean'      = @{ VICTORY_RAM_LINE = '1'; VICTORY_LIST_IDLE_S = '30'; VICTORY_SCRATCH_IDLE_S = '30'; VICTORY_ALLOCATOR_MATCH = '1'; VICTORY_RAM_KEEP_S = '30'; VICTORY_WINDOW_KB = '1024'; VICTORY_WINDOW_TAILS = '1' }
     # Upstream PR candidates (docs/pr-candidates.md), off by default until measured:
     # #404, the list of steps done on the card recorded on a thread of its own
     'card-rec'      = @{ VICTORY_CARD_REC = '1' }

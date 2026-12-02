@@ -195,7 +195,7 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
-    if !at.is_null() && commit_books() {
+    if !at.is_null() && books_kept() {
         books_allocated(at as usize, size, kind, asked, flags, constrained && !placeholder);
     }
     at
@@ -359,7 +359,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
-    if commit_books() {
+    if books_kept() {
         DEFAULT_HEAP.fetch_add(layout.size() as u64, Ordering::Relaxed);
     }
     // SAFETY: the block holds the alignment (at least the header) and then
@@ -382,7 +382,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            if commit_books() {
+            if books_kept() {
                 books_released(address as usize);
             }
             VirtualFree(address, 0, MEM_RELEASE);
@@ -390,7 +390,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        if commit_books() {
+        if books_kept() {
             // (Blocks made before the books were kept are none: the switch
             // is read before the title runs.)
             let _ = DEFAULT_HEAP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(size as u64)));
@@ -465,7 +465,7 @@ impl Section {
                 return None;
             }
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                pages_committed(self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel), 1 << (p % 64));
             }
             page += run;
         }
@@ -494,7 +494,7 @@ impl Section {
         }
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            pages_committed(word.fetch_or(bit, Ordering::AcqRel), bit);
         }
         true
     }
@@ -519,6 +519,8 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        let pages: u32 = self.committed.iter().map(|w| w.load(std::sync::atomic::Ordering::Relaxed).count_ones()).sum();
+        PAGES_COMMITTED.fetch_sub(u64::from(pages) * PAGE as u64, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }
@@ -2775,7 +2777,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
-    if kind & MEM_RELEASE != 0 && commit_books() {
+    if kind & MEM_RELEASE != 0 && books_kept() {
         books_released(address as usize);
     }
     // SAFETY: the title's own arguments.
@@ -2829,6 +2831,64 @@ fn commit_books() -> bool {
         on
     });
     *ON
+}
+
+/// Whether the books' running parts are kept: the title's reservations
+/// ([`REGIONS`]) and [`DEFAULT_HEAP`]. With the commit books, or with the
+/// host memory line (`VICTORY_RAM_LINE=1`), which asks [`title_memory`]
+/// once a minute. Either is read before the title runs.
+fn books_kept() -> bool {
+    commit_books() || victory_gpu::ram_line_on()
+}
+
+/// Bytes of the title's physical pages committed now: a page counts from
+/// the first view or write that commits it until its section goes. Kept
+/// always (an atomic where a page is first committed).
+static PAGES_COMMITTED: AtomicU64 = AtomicU64::new(0);
+
+/// A commit bit `bit` was set in a word that held `before`: counted in
+/// [`PAGES_COMMITTED`] if it is new.
+fn pages_committed(before: u64, bit: u64) {
+    if before & bit == 0 {
+        PAGES_COMMITTED.fetch_add(PAGE as u64, Ordering::Relaxed);
+    }
+}
+
+/// For the host memory line (`victory_gpu::title_memory_probe`): the
+/// title's `XMemVirtualAlloc` allocations, the bytes they reserve and those
+/// committed in them, the physical pages committed, and `XMemAllocDefault`'s
+/// bytes. A query per stretch of each allocation, none per page: without
+/// the books' working-set questions.
+fn title_memory() -> victory_gpu::TitleMemory {
+    use windows_sys::Win32::System::Memory::{MEM_PRIVATE, VirtualQuery};
+    let regions: Vec<usize> = REGIONS.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+    let (mut reserved, mut committed) = (0u64, 0u64);
+    for &base in &regions {
+        let mut at = base;
+        loop {
+            // SAFETY: plain data filled in by the query.
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            if unsafe { VirtualQuery(at as *const c_void, &mut m, size_of_val(&m)) } == 0 || m.AllocationBase as usize != base {
+                break;
+            }
+            reserved += m.RegionSize as u64;
+            if m.State == MEM_COMMIT && m.Type == MEM_PRIVATE {
+                committed += m.RegionSize as u64;
+            }
+            match at.checked_add(m.RegionSize) {
+                Some(next) if next > at => at = next,
+                _ => break,
+            }
+        }
+    }
+    [
+        regions.len() as u64,
+        reserved,
+        committed,
+        PAGES_COMMITTED.load(Ordering::Relaxed),
+        DEFAULT_HEAP.load(Ordering::Relaxed),
+    ]
 }
 
 /// What [`XMemVirtualAlloc`] reserved for the title (not placeholders, whose
@@ -3093,6 +3153,7 @@ fn books_line(c: &Census) -> String {
 }
 
 pub(crate) fn module() -> HleModule {
+    victory_gpu::title_memory_probe(title_memory);
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
     let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
