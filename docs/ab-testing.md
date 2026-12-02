@@ -94,6 +94,8 @@ and measuring starts at its first frame line plus `--warmup`.
 | `split-wide` | `VICTORY_PREP_SPLIT=1` + `VICTORY_PRELUDES_WIDE=1` | the two together: preludes in parallel on the sending thread |
 | `ui-1440p` | `VICTORY_LEGACY_UI_1440P=1` | upstream PR #358, the HUD and menus at their size at 1440p. A picture fix: compare by eye, not by frame time |
 | `faces` | `VICTORY_FACE_KERNELS=1` | upstream PR #378, faces with their textures and full hair in close-ups. A picture fix: compare by eye. The first run translates the 25 face kernels again |
+| `fresh-first` / `recheck-shown` | `VICTORY_FRESH_FIRST=1` / `VICTORY_RECHECK_SHOWN=1` | docs/vram-textures.md: textures never uploaded go before looks again; textures the title shows elsewhere are looked at for good. Read the draw.rs line every 5 s |
+| `vram-fit` | both, plus `VICTORY_DLSS_MODE=performance` | docs/vram-textures.md. A smaller scene: compare VRAM and the picture, frame times only with a base run at `-Dlss performance` |
 
 Every run also gets `VICTORY_BENCHMARK=1`, so every frame's time is logged. To add a preset, add one line to
 the `$presets` table at the top of `scripts\ab-test.ps1`.

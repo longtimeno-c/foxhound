@@ -80,6 +80,11 @@ $presets = [ordered]@{
     'ui-1440p'      = @{ VICTORY_LEGACY_UI_1440P = '1' }
     # #378, the head blend-shape mapping made at first use and face kernels without LDS bounds (a picture fix)
     'faces'         = @{ VICTORY_FACE_KERNELS = '1' }
+    # docs/vram-textures.md: never-uploaded textures before looks again; textures shown elsewhere looked at for good
+    'fresh-first'   = @{ VICTORY_FRESH_FIRST = '1' }
+    'recheck-shown' = @{ VICTORY_RECHECK_SHOWN = '1' }
+    # both, plus DLSS Performance's smaller scene targets (a different picture: compare with base at -Dlss performance)
+    'vram-fit'      = @{ VICTORY_FRESH_FIRST = '1'; VICTORY_RECHECK_SHOWN = '1'; VICTORY_DLSS_MODE = 'performance' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
