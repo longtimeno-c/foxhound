@@ -2281,6 +2281,82 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+/// Jobs handed to the kept threads ([`wide_spawn`]) and not waited for yet;
+/// waited for when dropped.
+pub(crate) struct Spawned {
+    left: Option<Arc<(Mutex<usize>, std::sync::Condvar)>>,
+}
+
+/// Hands `jobs` to the kept threads and returns at once (`VICTORY_PLAN_AHEAD`,
+/// after ReVIctory 193c2f3). [`Spawned::wait`], or its drop, does what is
+/// still queued on the waiting thread, then waits for the rest: what the jobs
+/// borrow must outlive that.
+pub(crate) fn wide_spawn(jobs: Vec<Box<dyn FnOnce() + Send>>) -> Spawned {
+    if jobs.is_empty() {
+        return Spawned { left: None };
+    }
+    let workers = workers();
+    let wake = jobs.len().min(wide_threads());
+    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs {
+            let left = left.clone();
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            queue.push_back(Box::new(move || {
+                job();
+                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                *n -= 1;
+                if *n == 0 {
+                    left.1.notify_all();
+                }
+            }));
+        }
+    }
+    if wake >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..wake).for_each(|_| workers.more.notify_one());
+    }
+    Spawned { left: Some(left) }
+}
+
+impl Spawned {
+    /// Takes jobs off the queue (these or others) until it is empty, then
+    /// waits for those other threads are doing.
+    pub(crate) fn wait(mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        let Some(left) = self.left.take() else {
+            return;
+        };
+        let workers = workers();
+        loop {
+            let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            match job {
+                Some(job) => {
+                    workers.there.fetch_sub(1, Ordering::AcqRel);
+                    job()
+                }
+                None => break,
+            }
+        }
+        spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
+        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n > 0 {
+            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.

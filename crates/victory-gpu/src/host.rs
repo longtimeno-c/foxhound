@@ -5092,6 +5092,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+mod plan;
 pub(crate) mod present_aside;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -7317,6 +7318,10 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
+        // The lists folded per copy on the threads beside meanwhile
+        // (`VICTORY_PLAN_AHEAD`, [`plan`]); taken where the steps are walked.
+        let mut plan = plan::plan_ahead().then(|| plan::Plan::start(runs)).flatten();
+        let mut folds: Option<Vec<plan::ListFold>> = None;
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`, 0: not).
         let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
@@ -7461,7 +7466,14 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            match plan.as_mut() {
+                Some(plan) => {
+                    let taken = plan.take(runs);
+                    plan::join_whole(&taken, &mut batch.spans, &mut batch.spans_at);
+                    folds = Some(taken);
+                }
+                None => batch.copy_spans(runs),
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -7516,7 +7528,8 @@ impl Host {
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
-            batch.refresh_front(runs, &parts);
+            let folds = folds.take().or_else(|| plan.as_mut().map(|plan| plan.take(runs)));
+            batch.refresh_front(runs, &parts, folds);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
@@ -9950,6 +9963,7 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    plan::line(frames);
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
@@ -10541,14 +10555,31 @@ impl Batch {
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
-    /// submission beginning at each of `parts`.
-    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+    /// submission beginning at each of `parts`; `folds`: the lists' steps
+    /// folded on the threads beside (`VICTORY_PLAN_AHEAD`, [`plan`]), else
+    /// walked here.
+    fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize], folds: Option<Vec<plan::ListFold>>) {
+        let mut due = Vec::new();
+        let found = match folds {
+            Some(folds) => plan::front(self, &folds, parts, &mut due),
+            None => self.walk_front(runs, parts, &mut due),
+        };
+        self.refresh_found(found, due);
+    }
+
+    /// [`Batch::refresh_front`]'s walk over the steps of `runs`: per copy the
+    /// spans in front of them (`front_spans`), the textures due into `due`.
+    fn walk_front(
+        &mut self,
+        runs: &[&HostList],
+        parts: &[usize],
+        due: &mut Vec<std::sync::Arc<crate::texture::Staging>>,
+    ) -> Vec<(usize, usize, usize)> {
         // The copies refreshed, by address: as the submission's one asking
         // found them, or found here.
         if self.spans.is_empty() {
             self.copy_spans(runs);
         }
-        let mut due = Vec::new();
         self.touches.clear();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
@@ -10601,7 +10632,12 @@ impl Batch {
             GAPS[2].fetch_add(pieces, Ordering::Relaxed);
             GAPS[3].fetch_add(by.len() as u64, Ordering::Relaxed);
         }
-        let found = front_spans(self.touches.drain(..));
+        front_spans(self.touches.drain(..))
+    }
+
+    /// The rest of [`Batch::refresh_front`]: the spans `found` in front of
+    /// the steps and the textures `due` brought up to date on the threads.
+    fn refresh_found(&mut self, found: Vec<(usize, usize, usize)>, due: Vec<std::sync::Arc<crate::texture::Staging>>) {
         let spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
