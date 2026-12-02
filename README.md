@@ -136,7 +136,9 @@ copy's folder or .exe>` (see *Run*).
    52 GB, and whether it has a fixed size) and the RAM free now, naming the big programs to close (browsers,
    Discord, a Rust build). **Check this PC** (top right) shows the whole list at any time. **Safe settings**
    puts every list back to its tested choice and clears the further switches, after copying `launcher.ini` to
-   `launcher-<time>.ini.bak` beside it.
+   `launcher-<time>.ini.bak` beside it. `launcher.ini` may be edited while the launcher is open (by hand or by
+   `scripts/ab-test.ps1`): Play reads the edit, uses it, says so in the status line and the run's log, and keeps
+   it when the launcher writes the file.
 
 3. Behind a loading screen the launcher translates the title's shaders (2 to 5 minutes, once per version of
    foxhound) and compiles the pipelines earlier runs asked for (seconds; minutes after an update of foxhound or

@@ -179,27 +179,70 @@ namespace Foxhound
     }
 
     // launcher.ini: key=value lines; in a value a line break is written as \n, a backslash as two.
+    // The file may be edited while the launcher is open (by hand, a script, scripts\ab-test.ps1): when its write time
+    // has changed, Save reads it again first and writes back only the keys set here since, so the outside edits to
+    // the other keys stay and Play starts the game with them.
     class Store
     {
         public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "foxhound");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
-        readonly Dictionary<string, string> values = new Dictionary<string, string>();
+        Dictionary<string, string> values = new Dictionary<string, string>();
+        readonly HashSet<string> changed = new HashSet<string>();
+        DateTime stamp;
         public static string File_ { get { return Path.Combine(Dir, "launcher.ini"); } }
 
         public static Store Load()
         {
             Store s = new Store();
+            s.stamp = Stamp();
+            s.values = Read();
+            return s;
+        }
+
+        static DateTime Stamp()
+        {
+            try { return File.GetLastWriteTimeUtc(File_); }
+            catch (Exception) { return DateTime.MinValue; }
+        }
+
+        static Dictionary<string, string> Read()
+        {
+            Dictionary<string, string> read = new Dictionary<string, string>();
             try
             {
                 foreach (string line in File.ReadAllLines(File_, Encoding.UTF8))
                 {
                     int eq = line.IndexOf('=');
-                    if (eq > 0) s.values[line.Substring(0, eq)] = Unescape(line.Substring(eq + 1));
+                    if (eq > 0) read[line.Substring(0, eq)] = Unescape(line.Substring(eq + 1));
                 }
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
-            return s;
+            return read;
+        }
+
+        // The keys an outside edit changed since the file was read (none: it was not changed), the keys set here
+        // since kept as set here.
+        List<string> Refresh()
+        {
+            List<string> outside = new List<string>();
+            DateTime now = Stamp();
+            if (now == stamp) return outside;
+            Dictionary<string, string> read = Read();
+            foreach (string key in changed)
+            {
+                string mine;
+                if (values.TryGetValue(key, out mine)) read[key] = mine;
+            }
+            foreach (KeyValuePair<string, string> p in read)
+            {
+                string had;
+                if (!values.TryGetValue(p.Key, out had) || had != p.Value) outside.Add(p.Key);
+            }
+            foreach (string key in values.Keys) if (!read.ContainsKey(key)) outside.Add(key);
+            values = read;
+            stamp = now;
+            return outside;
         }
 
         // \\ is a backslash, \n a line break (a path may hold "\n" itself).
@@ -222,10 +265,20 @@ namespace Foxhound
 
         public bool Has(string key) { return values.ContainsKey(key); }
 
-        public void Set(string key, string value) { values[key] = value ?? ""; }
-
-        public void Save()
+        // (A value set to what it is already does not count as set here: the further switches' box is stored on
+        // every Play and must not undo an outside edit of them.)
+        public void Set(string key, string value)
         {
+            string had;
+            if (values.TryGetValue(key, out had) && had == (value ?? "")) return;
+            values[key] = value ?? "";
+            changed.Add(key);
+        }
+
+        // Writes the file; returns the keys an outside edit had changed since it was read (empty: none).
+        public List<string> Save()
+        {
+            List<string> outside = Refresh();
             try
             {
                 Directory.CreateDirectory(Dir);
@@ -233,9 +286,12 @@ namespace Foxhound
                 foreach (KeyValuePair<string, string> p in values) lines.Add(p.Key + "=" + p.Value.Replace("\r", "").Replace("\\", "\\\\").Replace("\n", "\\n"));
                 lines.Sort(StringComparer.Ordinal);
                 File.WriteAllLines(File_, lines.ToArray(), new UTF8Encoding(false));
+                changed.Clear();
+                stamp = Stamp();
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+            return outside;
         }
     }
 
@@ -1785,6 +1841,7 @@ namespace Foxhound
         volatile bool cancelled;
         StreamWriter log;
         string logPath = "";
+        string iniNote;        // an outside edit of launcher.ini picked up at Play, for the run's log
         IntPtr window = IntPtr.Zero;
         bool quitting;
         bool stopping;         // the launcher's "Stop the game" ended it
@@ -2124,7 +2181,17 @@ namespace Foxhound
         {
             if (game != null || loading != null) return;
             store.Set("extra", extraBox.Text.Replace("\r", ""));
-            store.Save();
+            // launcher.ini edited outside while this window was open: those values are used, and shown.
+            List<string> outside = store.Save();
+            iniNote = null;
+            if (outside.Count > 0)
+            {
+                iniNote = "launcher.ini was changed outside the launcher; used: " + string.Join(", ", outside.ToArray());
+                panel.Fill();
+                ShowPaths();
+                extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
+                status.Text = iniNote;
+            }
             if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher."; return; }
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
@@ -2356,6 +2423,7 @@ namespace Foxhound
                 foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
+                if (iniNote != null) log.WriteLine("# " + iniNote);
                 Process p2 = new Process();
                 p2.StartInfo = Info(Victory, "run \"" + exe + "\" --console " + console + " --execute", here, env);
                 StreamWriter w = log;
