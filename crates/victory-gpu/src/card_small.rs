@@ -159,6 +159,8 @@ impl Drop for Sending {
 /// `n` frames were drawn.
 pub(crate) fn frames(n: u64) {
     FRAMES.fetch_add(n, Ordering::Relaxed);
+    #[cfg(windows)]
+    crate::winrefresh::frames(n);
 }
 
 /// The line for the log, with what was counted since the last one taken; `None` if no frame

@@ -101,6 +101,9 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Of a window: its 64 KiB pages locked in the working set
+    /// (`VICTORY_WINDOW_LOCK_MB`, [`crate::winrefresh`]), a bit each.
+    locked: AtomicU64,
     /// The bytes this copy (made by [`by_address`]) counts in
     /// [`BY_ADDRESS_CARD`], given back when it goes; 0 for any other copy.
     by_address_card: u64,
@@ -3581,6 +3584,11 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        // Unlocked while the CPU side is still mapped (`buffer` goes after this).
+        let locked = *self.locked.get_mut();
+        if locked != 0 {
+            crate::winrefresh::unlock(locked, self.data, self.len as usize);
+        }
         if self.by_address_card > 0 {
             BY_ADDRESS_CARD.fetch_sub(self.by_address_card, Ordering::Relaxed);
         }
@@ -4151,6 +4159,7 @@ impl Shadow {
             },
             card: None,
             window: false,
+            locked: AtomicU64::new(0),
             by_address_card: 0,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
@@ -5083,6 +5092,8 @@ impl Shadow {
         thread_local! {
             static WRITTEN: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        // A window's pieces are timed for `crate::winrefresh`'s line.
+        let timed = self.window.then(std::time::Instant::now);
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             let planned = WRITTEN.with_borrow_mut(|written| {
                 let now = crate::watch::writes_into(from, to, true, written)?;
@@ -5092,7 +5103,12 @@ impl Shadow {
                 Some(self.plan_stale(from, to, now, written))
             });
             if let Some(runs) = planned {
+                let asked = timed.map(|t| t.elapsed());
                 let copied = self.take_all(runs);
+                if let (Some(t), Some(asked)) = (timed, asked) {
+                    let taking = t.elapsed() - asked;
+                    crate::winrefresh::piece(asked.as_nanos() as u64, taking.as_nanos() as u64);
+                }
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5111,7 +5127,11 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let whole = self.window.then(std::time::Instant::now);
         self.copy(from, to);
+        if let Some(whole) = whole {
+            crate::winrefresh::whole(whole.elapsed().as_nanos() as u64, (to - from) as u64);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -5257,10 +5277,26 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        // A window's runs, for `crate::winrefresh`: how many of their pages are
+        // out of the working set, and with `VICTORY_WINDOW_LOCK_MB` the CPU
+        // side's pages locked in after the taking.
+        let window = self.window && !self.mapped && self.place.is_none();
+        let kept = (window && crate::winrefresh::locking()).then(|| runs.clone());
+        if window {
+            crate::winrefresh::sample(self.data, self.start as usize, &runs);
+            crate::winrefresh::taken(runs.len(), bytes as u64);
+        }
+        let start = self.start as usize;
+        let lock = |kept: Option<Vec<(usize, usize, bool)>>| {
+            if let Some(runs) = kept {
+                crate::winrefresh::keep(&self.locked, self.data, start, self.len as usize, &runs);
+            }
+        };
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
+            lock(kept);
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
@@ -5281,6 +5317,7 @@ impl Shadow {
             let (from, to, known) = parts[i];
             this.take(from, to, known);
         });
+        lock(kept);
         bytes
     }
 

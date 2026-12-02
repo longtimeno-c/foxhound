@@ -156,6 +156,8 @@ $presets = [ordered]@{
     'ws-title'      = @{ VICTORY_WORKING_SET = 'title' }
     # docs/cpu3.md: a submission's write-watch asking made on 4 threads, a run of pages to each
     'ask-wide'      = @{ VICTORY_ASK_WIDE = '4' }
+    # docs/window-refresh.md: the windows' CPU-side pages a refresh copied into kept in the working set, up to 512 MB
+    'window-lock'   = @{ VICTORY_WINDOW_LOCK_MB = '512' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

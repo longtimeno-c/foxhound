@@ -108,6 +108,8 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod winrefresh;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]

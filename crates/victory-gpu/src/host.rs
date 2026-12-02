@@ -11939,6 +11939,11 @@ impl Meter {
             if let Some(line) = crate::card_small::line(crate::shadow::min_kb()) {
                 tracing::info!("{line}");
             }
+            // The windows' part of those refreshes, split (`crate::winrefresh`,
+            // docs/window-refresh.md).
+            if let Some(line) = crate::winrefresh::line() {
+                tracing::info!("{line}");
+            }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
