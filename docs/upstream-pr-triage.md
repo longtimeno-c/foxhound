@@ -1161,7 +1161,7 @@ PRs it took. Numbers missing from the list below are issues.
 
 | PR | Title (short) | Author | +/- | State | Verdict | Reason |
 |---|---|---|---|---|---|---|
-| #418 | Builder library calls skipped when `VICTORY_BVH_BUILDER` is off | wellisrite | +142/-0 | taken upstream (467bbf6) | **Test first** | Interposes `XboxBvhBuilder.dll`'s build, copy and rehydrate calls when ray-tracing builds are off (the default): crashes "Failed to allocate upload buffer" on a 12 GB card at scene load (issue #375). Relevant to this PC, but it changes the default path with no switch; port behind one and test a scene load |
+| #418 | Builder library calls skipped when `VICTORY_BVH_BUILDER` is off | wellisrite | +142/-0 | taken upstream (467bbf6) | **Ported** (`VICTORY_BVH_STUB=1`, off; docs/upstream-083.md) | Interposes `XboxBvhBuilder.dll`'s build, copy and rehydrate calls when ray-tracing builds are off (the default): crashes "Failed to allocate upload buffer" on a 12 GB card at scene load (issue #375). Relevant to this PC, but it changes the default path with no switch; port behind one and test a scene load |
 | #420 | Sony pads keep their host slots beside XInput controllers | Yoshi-233 | +60/-11 | taken upstream (5904800) | Skip | Matters only with a Sony pad on raw HID; take it if one is used |
 | #421 | Sony pad reader takes reports as long as Windows gives them | retroiffy | +109/-7 | taken upstream (4e8ddc3) | Skip | As #420 (Bluetooth DS4 report length) |
 | #422 | 3440x1440 without an upscaler: a 0.7 scene | retroiffy | +42/-19 | taken upstream (1d429a6) | Skip | Not this monitor; touches `native_1440p.rs` (a title patch, stock bytes checked) |
@@ -1171,3 +1171,11 @@ PRs it took. Numbers missing from the list below are issues.
 | #435 | Repeating DLSS/FSR failure and Streamline warnings rate-limited | Pototoooo | +120/-3 | open | Port later (small) | Log-only: 72,224 identical warning lines in a 97-minute session on a 12 GB card. Clear and small, but it does not apply to main (upstream's FSR path in `streamline.rs` is not on main); redo by hand if the log spam shows here |
 
 No security problems in any of them.
+
+## Upstream's rewritten history (2026-12-02)
+
+Upstream rewrote its main (tip 7dbcdcb, 0.8.3); it shares no commit with ours. Our 94c3c5f matches its 390120a,
+and 494 commits follow. Their triage, what we already had and what was ported (#418, `PRESSURE_RELATIVE`,
+`QUEUE_SNAPSHOT`, the four `THIN_*` switches, `LOCK_TRIM`, `GPU_RO_SKIP`, #367's refresh half as
+`REFRESH_MIN`, `CARD_SETS`; all off by default) are in docs/upstream-083.md. PR numbers above still name the same
+PRs; upstream commit hashes quoted before the section on PRs opened after #412 may be of the old history.

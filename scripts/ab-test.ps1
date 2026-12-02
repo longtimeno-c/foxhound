@@ -182,6 +182,8 @@ $presets = [ordered]@{
     'refresh-min'   = @{ VICTORY_REFRESH_MIN = '1' }
     # docs/upstream-083.md (upstream 4b1b8da): a submission's copies in card memory matched by address sets, not scans
     'card-sets'     = @{ VICTORY_CARD_SETS = '1' }
+    # docs/upstream-083.md (upstream 2f1fb79): 0.8.3's four texture and memory settings that its launcher sets for everyone
+    'upstream-four' = @{ VICTORY_KEEP_SHOWN = '2'; VICTORY_QUEUE_SNAPSHOT = '1'; VICTORY_TEXTURE_STAGE_MS = '24'; VICTORY_PRESSURE_RELATIVE = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
