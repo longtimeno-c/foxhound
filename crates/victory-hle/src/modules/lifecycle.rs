@@ -353,6 +353,92 @@ fn tell_launcher(wparam: WPARAM, lparam: LPARAM) -> bool {
     true
 }
 
+/// A key that ends the title the way its window's close button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuitKey {
+    vk: usize,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+}
+
+/// `VICTORY_QUIT_KEY`: a key that ends the title as closing its window does
+/// (its suspend routines, then a save under way is let finish, then the
+/// pipelines are saved). A key's name (`F12`, `End`, `Pause`, `Q`, `0`) or
+/// a virtual-key number (`0x7B`, `123`), with any of `ctrl+`, `shift+` and
+/// `alt+` before it: `ctrl+shift+q`. Unset: none besides Alt+F4. The title
+/// has no way out of its own, as on the console.
+fn parse_quit_key(text: &str) -> Option<QuitKey> {
+    let mut key = QuitKey { vk: 0, ctrl: false, shift: false, alt: false };
+    let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
+    let name = parts.pop()?.to_ascii_uppercase();
+    for p in parts {
+        match p.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => key.ctrl = true,
+            "shift" => key.shift = true,
+            "alt" => key.alt = true,
+            _ => return None,
+        }
+    }
+    key.vk = match name.as_str() {
+        "END" => 0x23,
+        "HOME" => 0x24,
+        "PAUSE" => 0x13,
+        "INSERT" => 0x2D,
+        "DELETE" => 0x2E,
+        "SCROLLLOCK" => 0x91,
+        n if n.len() == 1 && n.as_bytes()[0].is_ascii_alphanumeric() => usize::from(n.as_bytes()[0]),
+        n if n.starts_with('F') && n.len() > 1 => match n[1..].parse::<usize>() {
+            Ok(f @ 1..=24) => 0x6F + f,
+            _ => return None,
+        },
+        n => {
+            let number = match n.strip_prefix("0X") {
+                Some(hex) => usize::from_str_radix(hex, 16).ok()?,
+                None => n.parse().ok()?,
+            };
+            if !(1..=0xFE).contains(&number) {
+                return None;
+            }
+            number
+        }
+    };
+    Some(key)
+}
+
+/// Whether a key press in the title's window asks to quit: Alt+F4 (unless
+/// `VICTORY_ALT_F4=0`), or `VICTORY_QUIT_KEY`. Alt+F4 went to the close
+/// button's path before too, but only where the title handed the key on to
+/// the system; taken here, it works whatever the title does with its keys.
+fn quit_key(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<&'static str> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+    static ALT_F4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<Option<QuitKey>> = std::sync::OnceLock::new();
+    // Held keys repeat: only the first press.
+    if lparam & (1 << 30) != 0 {
+        return None;
+    }
+    // (Bit 29 of a key message: Alt was down.)
+    let alt = message == wm::WM_SYSKEYDOWN && lparam & (1 << 29) != 0;
+    if alt && wparam == 0x73 && *ALT_F4.get_or_init(|| std::env::var_os("VICTORY_ALT_F4").is_none_or(|v| v != "0")) {
+        return Some("Alt+F4");
+    }
+    let asked = ASKED.get_or_init(|| {
+        let text = std::env::var("VICTORY_QUIT_KEY").ok()?;
+        let key = parse_quit_key(&text);
+        match key {
+            Some(_) => tracing::info!(key = text.trim(), "VICTORY_QUIT_KEY: this key ends the title"),
+            None => tracing::warn!(key = text.trim(), "VICTORY_QUIT_KEY is not a key foxhound knows; none set"),
+        }
+        key
+    });
+    let key = (*asked)?;
+    // SAFETY: plain queries of this thread's keyboard state.
+    let down = |vk: u16| unsafe { GetKeyState(i32::from(vk)) } < 0;
+    (wparam == key.vk && down(VK_CONTROL) == key.ctrl && down(VK_SHIFT) == key.shift && alt == key.alt)
+        .then_some("the quit key (VICTORY_QUIT_KEY)")
+}
+
 /// The mouse's movement comes to the title's window that is in front as raw
 /// input, for the stand-in pad's right stick (`gameinput::controls`); asked
 /// again at every activation, so it follows the window that is shown.
@@ -409,6 +495,12 @@ extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN) && tell_launcher(wparam, lparam) {
+        return 0;
+    }
+    if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN)
+        && let Some(why) = quit_key(message, wparam, lparam)
+    {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     match message {
@@ -565,7 +657,18 @@ pub fn wait_for_previous() {
     }
 }
 
+/// How long the end waits for a game save that is being written.
+const SAVE_DEADLINE: Duration = Duration::from_secs(10);
+
 fn end() {
+    // A save under way is let finish (its suspend routine, or the title
+    // before it, may have started one), and none starts after it.
+    let began = std::time::Instant::now();
+    if !super::xgamesave::hold_saves(SAVE_DEADLINE) {
+        tracing::warn!(seconds = SAVE_DEADLINE.as_secs(), "a game save was still being written; ending anyway");
+    } else if began.elapsed() > Duration::from_millis(50) {
+        tracing::info!(ms = began.elapsed().as_millis() as u64, "waited for a game save to finish");
+    }
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
@@ -596,6 +699,21 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    #[test]
+    fn quit_keys_are_read_by_name_number_and_modifiers() {
+        let key = |vk, ctrl, shift, alt| Some(QuitKey { vk, ctrl, shift, alt });
+        assert_eq!(parse_quit_key("F12"), key(0x7B, false, false, false));
+        assert_eq!(parse_quit_key("f1"), key(0x70, false, false, false));
+        assert_eq!(parse_quit_key("ctrl+shift+q"), key(usize::from(b'Q'), true, true, false));
+        assert_eq!(parse_quit_key("Alt + End"), key(0x23, false, false, true));
+        assert_eq!(parse_quit_key("0x7B"), key(0x7B, false, false, false));
+        assert_eq!(parse_quit_key("123"), key(123, false, false, false));
+        assert_eq!(parse_quit_key("7"), key(usize::from(b'7'), false, false, false));
+        for wrong in ["", "F25", "F0", "win+q", "0x100", "0x0", "quit"] {
+            assert_eq!(parse_quit_key(wrong), None, "{wrong}");
+        }
+    }
 
     #[test]
     fn registrations_come_and_go() {

@@ -75,6 +75,33 @@ fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// For the end of the process: waits up to `most` for a save that is being
+/// written (a commit, a delete) to finish, then keeps the lock, so that no
+/// later one starts before the process is gone. A save cut halfway leaves the
+/// version before it (commits are renames), but the title's newest progress
+/// is lost with it. Whether no save was under way by the end of `most`.
+pub(crate) fn hold_saves(most: std::time::Duration) -> bool {
+    hold(&SAVES, most)
+}
+
+fn hold(lock: &'static Mutex<()>, most: std::time::Duration) -> bool {
+    let began = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(held) => {
+                std::mem::forget(held);
+                return true;
+            }
+            Err(std::sync::TryLockError::Poisoned(held)) => {
+                std::mem::forget(held.into_inner());
+                return true;
+            }
+            Err(std::sync::TryLockError::WouldBlock) if began.elapsed() >= most => return false,
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+}
+
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
 /// byte becomes `%XX`. The result never contains a dot.
 fn file_name(name: &str) -> String {
@@ -991,6 +1018,24 @@ mod tests {
     }
 
     static STEPS: AtomicU32 = AtomicU32::new(0);
+
+    #[test]
+    fn the_end_waits_for_a_save_under_way_and_keeps_later_ones_out() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let (taken, take) = std::sync::mpsc::channel();
+        let saving = std::thread::spawn(move || {
+            let _held = LOCK.lock().unwrap();
+            taken.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+        take.recv().unwrap();
+        // Too short a wait: the save is still being written.
+        assert!(!hold(&LOCK, std::time::Duration::from_millis(20)));
+        assert!(hold(&LOCK, std::time::Duration::from_secs(10)));
+        saving.join().unwrap();
+        // Held for good: a later save does not start.
+        assert!(LOCK.try_lock().is_err());
+    }
 
     /// In a child process of the crash test, stops for good at the step
     /// `VICTORY_SAVE_STOP` names and says so.
