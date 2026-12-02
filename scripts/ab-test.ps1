@@ -78,6 +78,8 @@ $presets = [ordered]@{
     'split-wide'    = @{ VICTORY_PREP_SPLIT = '1'; VICTORY_PRELUDES_WIDE = '1' }
     # #358, the HUD and menus at their size on the Series X 1440p profile (a picture fix: look, don't time)
     'ui-1440p'      = @{ VICTORY_LEGACY_UI_1440P = '1' }
+    # #378, the head blend-shape mapping made at first use and face kernels without LDS bounds (a picture fix)
+    'faces'         = @{ VICTORY_FACE_KERNELS = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

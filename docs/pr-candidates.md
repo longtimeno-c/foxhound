@@ -1,6 +1,6 @@
 # Upstream PR candidates behind switches
 
-Four open PRs from readmet3xt-lab/foxhound were triaged as "needs game testing before deciding". Each one is
+Five open PRs from readmet3xt-lab/foxhound were triaged as "needs game testing before deciding". Each one is
 ported onto main behind a new switch that is **off by default**, so it can be A/B-tested with the game without a
 rebuild. With the switch off, the code does exactly what it did before the port. Each commit names its PR in an
 `Upstream:` line and credits the PR's author.
@@ -16,6 +16,7 @@ first, and the image file on disk is not changed.
 | #287 | `VICTORY_TEXTURE_BLIND_ONCE=1` | GPU: deduplicate unchanged guarded texture blind hashes within a frame |
 | #358 | `VICTORY_LEGACY_UI_1440P=1` | Fix HUD and menu scaling in the Series X 1440p profile |
 | #337 | `VICTORY_PRELUDES_WIDE=1` | perf(host): record state and upload preludes in parallel across lists |
+| #378 | `VICTORY_FACE_KERNELS=1` | Characters: the head blend-shape kernel made at first use, face kernels without LDS bounds |
 
 ## #404: card-steps list recorded on a thread of its own (`VICTORY_CARD_REC=1`)
 
@@ -135,3 +136,41 @@ in which no allocator stands twice.
 - The new line "the lists' preludes side by side per frame (VICTORY_PRELUDES_WIDE)". Its ms is wall time.
 - The submitting thread, and the sender's time.
 - Test it both with and without `VICTORY_PREP_SPLIT=1`.
+
+## #378: faces in close-ups (`VICTORY_FACE_KERNELS=1`)
+
+Ported later than the four above, after a session showed the fault: characters with no face textures and only half
+their hair. The log had the head blend-shape mapping (compute `61e54e90adccaf6a`) first bound at one frame and its
+host pipeline made about a minute later. The title dispatches that mapping only once per head, so the dispatch was
+dropped. The PR's diff touches four Rust sources only; no build scripts, network access or DLL loads.
+
+**What it does:**
+- **The mapping.** Its pipeline is marked a scene input, so it is queued early even on a cold cache. If it is still
+  missing at its first dispatch, the submitting thread makes it there and then (`Pending::make`, which joins a build
+  already under way) instead of waiting within the frame's budget and skipping the dispatch.
+- **The face kernels.** 25 programs, the face network and the head normals (`shader_cache::face_lds`, by the first
+  eight BLAKE3 bytes of their containers, Series X 1.0.2.1), address shared memory past the size in their headers.
+  `VICTORY_LDS_BOUNDS` reads such places as 0 and drops writes to them. These programs are translated as if
+  `VICTORY_LDS_BOUNDS=0`, through a thread-local scope (`emit::with_face_lds`) that lasts for that one
+  translation.
+
+**Changes from the PR:**
+- **The switch.** The PR was on for everyone. The port does both behind `VICTORY_FACE_KERNELS=1`, read once.
+- **The cache.** With the switch, the 25 face kernels are cached under the build fingerprint plus
+  `VICTORY_FACE_KERNELS=1`. Their translations with the bounds stay cached for runs without the switch, and no
+  other program is translated again. The pipeline library names pipelines by their DXIL, so it needs nothing.
+- **No container hash without the switch.** The PR hashed every container to look it up; the port does so only with
+  the switch on.
+- **One test left out.** The PR's ignored test needs a local copy of the mapping's container and a GPU; it isn't
+  ported. Its unit tests for the hash list and the thread-local scope are.
+
+**Claimed gain:** a visual fix for upstream issue #240 (missing heads in close-ups), tested by the author on an RTX
+5080.
+
+**Risk:**
+- A first dispatch of the mapping on a cold cache stalls the submitting thread for the pipeline's compile, once.
+- The hash list is for one build of the title; another build matches none of it and is left as before.
+- Without the bounds, a face kernel's reads past its shared memory see whatever the host holds there, not 0.
+
+**What to watch in an A/B run:** faces and hair in cutscene close-ups, by eye. The first run with the switch
+translates the 25 face kernels again.

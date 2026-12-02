@@ -604,7 +604,39 @@ pub(super) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
 /// Whether accesses outside a program's own shared memory are done as the console does them
 /// (reads give 0, writes are dropped; `VICTORY_LDS_BOUNDS=0`: taken as inside, as before).
 fn lds_bounds() -> bool {
-    !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
+    !FACE_LDS.get() && !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
+}
+
+thread_local! {
+    /// Set while [`with_face_lds`] runs on this thread.
+    static FACE_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, one translation, as if `VICTORY_LDS_BOUNDS=0`: the characters'
+/// face network and head normals kernels address shared memory past the size
+/// in their headers (the caller picks them, under `VICTORY_FACE_KERNELS=1`;
+/// after upstream #378). Only this thread and only until `f` returns: other
+/// workers and later programs keep their bounds.
+pub fn with_face_lds<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FACE_LDS.set(self.0);
+        }
+    }
+    let _restore = Restore(FACE_LDS.replace(true));
+    f()
+}
+
+#[test]
+fn face_lds_is_scoped_to_one_translation_and_worker() {
+    assert!(!FACE_LDS.get());
+    with_face_lds(|| {
+        with_face_lds(|| assert!(!lds_bounds()));
+        assert!(FACE_LDS.get());
+        assert!(!std::thread::spawn(|| FACE_LDS.get()).join().unwrap());
+    });
+    assert!(!FACE_LDS.get());
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host

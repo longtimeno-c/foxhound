@@ -168,15 +168,93 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // A face kernel under `VICTORY_FACE_KERNELS=1` is translated without the
+    // shared-memory bounds, and cached under a build of its own, so that its
+    // translation with the bounds stays in the cache for runs without the
+    // switch and every other program keeps its entry either way.
+    let face = face_kernels() && face_lds(blake3::hash(container).as_bytes());
+    let translate = |c: &[u8]| {
+        let emit = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
+        if face {
+            victory_shader::emit::with_face_lds(emit)
+        } else {
+            emit()
+        }
+    };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => {
+            let mut build = build();
+            if face {
+                let mut hash = blake3::Hasher::new();
+                hash.update(&build);
+                hash.update(b"VICTORY_FACE_KERNELS=1");
+                build = *hash.finalize().as_bytes();
+            }
+            cached(cache, &build, container, translate)
+        }
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// Whether the characters' face programs get the fixes of upstream #378
+/// (`VICTORY_FACE_KERNELS=1`, off by default; read once). Faces drew without
+/// their textures and with half their hair: the head blend-shape mapping
+/// (compute `61e54e90adccaf6a`), which the title dispatches only once for each
+/// head, lost that dispatch when its host pipeline was not made within the
+/// frame's wait (`pipeline::make::ready`), and the face network and head
+/// normals kernels ([`face_lds`]) address shared memory past the size in
+/// their headers, which `VICTORY_LDS_BOUNDS` reads as 0. With the switch the
+/// mapping is made early and, if still missing at its first dispatch, made
+/// there and then; the face kernels are translated without the bounds.
+pub(crate) fn face_kernels() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_FACE_KERNELS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_FACE_KERNELS=1: the head blend-shape mapping is made at its first dispatch, face kernels go without shared-memory bounds"
+            );
+        }
+        on
+    })
+}
+
+/// First eight BLAKE3 bytes of the containers of the 23 face network and two
+/// head normals programs (Series X 1.0.2.1), as identified for upstream #378.
+fn face_lds(hash: &[u8; 32]) -> bool {
+    let id = u64::from_be_bytes(hash[..8].try_into().expect("eight hash bytes"));
+    matches!(
+        id,
+        0x38a65783327c30b6
+            | 0x60c4f9d76c3aed89
+            | 0x3eed5349508763fb
+            | 0x25c0eac2493ca478
+            | 0xf8425d3c03df62a0
+            | 0x44679bc29abcf17a
+            | 0xd603b4c3b6505026
+            | 0x3931481a3e2ff49f
+            | 0x7031554d409c394f
+            | 0xe72489e94f2e167a
+            | 0xe52a6557e730c889
+            | 0xc41ee78453b1eed8
+            | 0xfcbb2e25040a325b
+            | 0x24a83bd1f400880f
+            | 0x6b1ec09dad51d662
+            | 0x95efe597345a9e17
+            | 0xe45172602f6280b6
+            | 0x0709e8356abd9082
+            | 0xe4576c6eca0f8ce3
+            | 0x6831220e1ed5878f
+            | 0x433e7b2c5496ceea
+            | 0x7de0f9db96ddd295
+            | 0x3d65925d7cd4a39a
+            | 0x7ae4af7c4309b836
+            | 0xe4a7e088c7780ce8
+    )
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -408,6 +486,20 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_lds_matches_the_container_hash_in_display_order() {
+        let hash = |id: u64| {
+            let mut h = [0xff; 32];
+            h[..8].copy_from_slice(&id.to_be_bytes());
+            h
+        };
+        assert!(face_lds(&hash(0xe4a7e088c7780ce8)));
+        assert!(face_lds(&hash(0x0709e8356abd9082)));
+        // The blend-shape mapping is made early instead (`pipeline::make`).
+        assert!(!face_lds(&hash(0x61e54e90adccaf6a)));
+        assert!(!face_lds(&hash(0xe4a7e088c7780ce9)));
+    }
 
     fn shader() -> HostShader {
         HostShader {

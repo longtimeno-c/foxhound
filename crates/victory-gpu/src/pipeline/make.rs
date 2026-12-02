@@ -49,6 +49,9 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    /// The head blend-shape mapping, which the title dispatches only once for
+    /// each head (`VICTORY_FACE_KERNELS=1`, [`crate::shader_cache::face_kernels`]).
+    head_mapping: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
 }
@@ -142,7 +145,12 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        let scene_input = scene_input(&shaders);
+        // With `VICTORY_FACE_KERNELS=1` the head blend-shape mapping is made
+        // early, as a scene input, and at its first dispatch if still missing
+        // (`ready`): a frame whose wait ran out lost the face for the scene.
+        let head_mapping = crate::shader_cache::face_kernels()
+            && shaders.iter().any(|s| s.stage == "compute" && s.hash == "61e54e90adccaf6a");
+        let scene_input = head_mapping || scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
@@ -150,6 +158,7 @@ impl Pending {
         Pending {
             screen,
             scene_input,
+            head_mapping,
             left_out,
             shaders,
             graphics,
@@ -308,8 +317,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.head_mapping {
+            // Its one dispatch is not repeated: a frame-budget timeout here
+            // loses the face for the rest of the scene. `make` joins a build
+            // already under way through the same `OnceLock`.
+            p.make();
+        } else {
+            start(p, REQUESTED);
+            wait(p, crate::frame::current());
+        }
     }
     let made = p.made.get();
     let host = made.and_then(Option::as_ref);
