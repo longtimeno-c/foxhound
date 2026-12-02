@@ -341,6 +341,9 @@ pub fn run(
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // The platform's structure-builder library: its builds, copies and rehydrations skipped while
+    // nothing uses them (VICTORY_BVH_STUB=1, off by default; upstream 467bbf6, PR #418).
+    let interposed = victory_hle::modules::xboxbvh::Interpose { inner: &interposed };
     // The startup intro movie skipped (VICTORY_SKIP_INTRO, off by default),
     // only with the stock Bink DLL.
     let interposed = victory_hle::bink::SkipIntro::new(&interposed, victory_hle::bink::asked(), || {

@@ -166,6 +166,8 @@ $presets = [ordered]@{
     'neutral-pending' = @{ VICTORY_NEUTRAL_PENDING = '1' }
     # docs/pr-candidates.md (#368): the reflections stand-in reads the frame's depth plane first (white-blue grain indoors)
     'miss-depth-frame' = @{ VICTORY_AMBIENT_MISS_DEPTH = 'frame' }
+    # docs/upstream-083.md (upstream 467bbf6, #418): the structure-builder library's builds, copies and rehydrations skipped ("Failed to allocate upload buffer" at load)
+    'bvh-stub'      = @{ VICTORY_BVH_STUB = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
