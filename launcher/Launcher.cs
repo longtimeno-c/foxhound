@@ -288,6 +288,28 @@ namespace Foxhound
         // RAM and page file at least, in GB.
         const double Needed = 52;
 
+        // The checklist's page file row: RAM and page file, whether the page file has a fixed size, and the
+        // problem (Warning) if there is one.
+        public static Prereqs.Row Row()
+        {
+            Status s = new Status();
+            if (!GlobalMemoryStatusEx(s)) return new Prereqs.Row("Page file", true, "not known");
+            double ram = s.TotalPhys / 1073741824.0, most = MostPageFileGb();
+            string problem = Warning();
+            if (problem != null) return new Prereqs.Row("Page file", false, problem);
+            double now = Math.Max(0, (s.TotalPageFile - s.TotalPhys) / 1073741824.0);
+            return new Prereqs.Row("Page file", true, most >= 0
+                ? string.Format("{0:0} GB of RAM and a fixed page file of at most {1:0} GB: {2:0} GB (needed: {3:0})", ram, most, ram + most, Needed)
+                : string.Format("{0:0} GB of RAM and a page file whose size Windows manages ({1:0} GB now; it can grow far enough). A fixed size of 20 GB or more is steadier", ram, now));
+        }
+
+        // RAM free now, in GB (-1: not known).
+        public static double FreeRamGb()
+        {
+            Status s = new Status();
+            return GlobalMemoryStatusEx(s) ? s.AvailPhys / 1073741824.0 : -1;
+        }
+
         // The PC's RAM in GB (0: not known).
         public static double RamGb()
         {
@@ -308,8 +330,7 @@ namespace Foxhound
             return string.Format(
                 "Windows can give programs at most {0:0} GB of memory on this PC: {1:0} GB of RAM and {2}.\n\n" +
                 "While the game runs, the test PC uses about 48 GB of it. When Windows runs out, the game stops, often with \"Failed to allocate\".\n\n" +
-                "Fix: Start, type \"View advanced system settings\", then Performance: Settings, Advanced, Virtual memory: Change. Tick \"Automatically manage paging file size for all drives\" (or set a maximum of at least {3:0} MB), then restart Windows.\n\n" +
-                "Play anyway?",
+                "Fix: Start, type \"View advanced system settings\", then Performance: Settings, Advanced, Virtual memory: Change. Tick \"Automatically manage paging file size for all drives\" (or set a maximum of at least {3:0} MB), then restart Windows.",
                 ram + most, ram, file, Math.Ceiling(Needed - ram) * 1024);
         }
 
@@ -370,8 +391,7 @@ namespace Foxhound
             return string.Format(
                 "Windows manages the page file's size, but it can grow only so far: Windows can give programs at most about {0:0} GB of memory on this PC ({1:0} GB of RAM, a page file of {2:0} GB now on {3}, {4}).\n\n" +
                 "While the game runs, the test PC uses about 48 GB of it. When Windows runs out, the game stops, often with \"Failed to allocate\".\n\n" +
-                "Fix: {5}, then restart Windows.\n\n" +
-                "Play anyway?",
+                "Fix: {5}, then restart Windows.",
                 reach, ram, now, where,
                 byDisk ? string.Format("{0:0} GB free there", free) : string.Format("Windows grows it to at most {0:0} GB there", cap),
                 byDisk
@@ -410,6 +430,234 @@ namespace Foxhound
                 sum += max / 1024.0;
             }
             return sum;                                                 // 0: no page file
+        }
+    }
+
+    // The prerequisites checklist (after Leila's prerequisites panel, written anew): checked before Play, where
+    // anything amiss is shown together with the rest (one window, "Play anyway?"), and shown whole by "Check this
+    // PC". Rows: AVX2, Microsoft's C++ runtime, free space on the game, cache and system drives, Windows' GPU
+    // scheduling, the graphics driver, the page file (MemoryCheck) and the RAM free now.
+    static class Prereqs
+    {
+        public class Row
+        {
+            public string Name, Text;
+            public bool Ok;
+            public Row(string name, bool ok, string text) { Name = name; Ok = ok; Text = text; }
+        }
+
+        [DllImport("kernel32.dll")] static extern bool IsProcessorFeaturePresent(uint feature);
+
+        // RAM free (GB) under which the checklist warns. While playing the game holds 14-21 GB in RAM; under about
+        // 1 GB free Windows pages it out: buildings vanish, textures blur, about a fifth fewer frames (README tips).
+        const double FreeRamNeeded = 20;
+
+        public static List<Row> Check(Store store, Card card, string exe)
+        {
+            List<Row> rows = new List<Row>();
+            // PF_AVX2_INSTRUCTIONS_AVAILABLE. victory.exe is built for x86-64-v3, and the title needs AVX2 itself.
+            bool avx2 = false;
+            try { avx2 = IsProcessorFeaturePresent(40); } catch (Exception) { }
+            rows.Add(new Row("AVX2", avx2, avx2 ? "present" :
+                "Windows does not report AVX2 on this processor. The game and victory.exe need it and would stop at the start. (Windows 10 before version 2004 may not report it even when it is there.)"));
+            rows.Add(CppRuntime());
+            rows.Add(Space(store, exe));
+            int sched = Recommended.GpuScheduling();
+            string fg = store.Get("framegen", "0");
+            bool wantsIt = Settings.DlssUsable(store, card) && store.Get("dlss", "balanced") != "off" && (fg == "1" || fg == "3" || fg == "4");
+            rows.Add(new Row("GPU scheduling", sched != 0 || !wantsIt,
+                sched == 1 ? "hardware-accelerated GPU scheduling is on"
+                : sched < 0 ? "not known"
+                : wantsIt ? "Hardware-accelerated GPU scheduling is off, and DLSS Frame Generation needs it. Settings, System, Display, Graphics, \"Change default graphics settings\": turn it on, then restart Windows."
+                : "off (only DLSS Frame Generation needs it)"));
+            rows.Add(Driver(card));
+            rows.Add(MemoryCheck.Row());
+            rows.Add(FreeRam());
+            return rows;
+        }
+
+        // victory.exe and the title load Microsoft's Visual C++ runtime from System32.
+        static Row CppRuntime()
+        {
+            bool there = false;
+            try
+            {
+                using (RegistryKey k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(@"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"))
+                    there = k != null && Convert.ToInt32(k.GetValue("Installed", 0)) == 1;
+            }
+            catch (Exception) { }
+            string sys = Environment.SystemDirectory;
+            there = there || File.Exists(Path.Combine(sys, "vcruntime140.dll")) && File.Exists(Path.Combine(sys, "msvcp140.dll"));
+            return new Row("C++ runtime", there, there ? "Microsoft Visual C++ 2015-2022 (x64) is installed" :
+                "Microsoft's Visual C++ runtime (x64) was not found, and victory.exe and the game need it (\"VCRUNTIME140.dll was not found\"). Install it from Microsoft: https://aka.ms/vs/17/release/vc_redist.x64.exe");
+        }
+
+        // Free space: the game's drive (nothing is written there, but a full SSD slows down and holds no page file),
+        // the cache folder's (translated shaders and pipeline lists, several GB) and the system drive's (NVIDIA's
+        // shader cache in %LOCALAPPDATA%, about 11 GB after a full warm-up). Needs on one drive add up.
+        static Row Space(Store store, string exe)
+        {
+            Dictionary<string, double> need = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> what = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Action<string, double, string> add = delegate(string path, double gb, string why)
+            {
+                string root;
+                try { root = Path.GetPathRoot(Path.GetFullPath(path)); } catch (Exception) { return; }
+                if (string.IsNullOrEmpty(root) || root.StartsWith(@"\\")) return;
+                root = root.TrimEnd('\\').ToUpperInvariant();
+                double had;
+                need[root] = (need.TryGetValue(root, out had) ? had : 0) + gb;
+                what[root] = what.ContainsKey(root) ? what[root] + ", " + why : why;
+            };
+            if (exe.Length > 0) add(exe, 2, "the game");
+            // (What the caches hold already is taken off; NVIDIA's moved elsewhere by a link is not judged.)
+            string cache = Settings.CacheDir(store);
+            if (cache.Length == 0) cache = Settings.DefaultCacheDir;
+            add(cache, Math.Max(1, 10 - FolderGb(cache)), "Foxhound's caches");
+            string dx = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"NVIDIA\DXCache");
+            bool linked = false;
+            try { linked = Directory.Exists(dx) && (File.GetAttributes(dx) & FileAttributes.ReparsePoint) != 0; } catch (Exception) { }
+            if (!linked) add(dx, Math.Max(1, 12 - FolderGb(dx)), "NVIDIA's shader cache");
+            List<string> parts = new List<string>();
+            bool ok = true;
+            foreach (KeyValuePair<string, double> d in need)
+            {
+                double free;
+                try { free = new DriveInfo(d.Key).AvailableFreeSpace / 1073741824.0; } catch (Exception) { continue; }
+                bool enough = free >= d.Value;
+                ok &= enough;
+                parts.Add(string.Format("{0} {1:0} GB free{2} ({3})", d.Key, free, enough ? "" : string.Format(", needs {0:0} GB", d.Value), what[d.Key]));
+            }
+            string text = string.Join("; ", parts.ToArray());
+            if (!ok) text += ". Free space there, or choose a cache folder on a roomier drive (Cache folder, Change...).";
+            return new Row("Free space", ok, parts.Count == 0 ? "not known" : text);
+        }
+
+        // The size of the files in a folder and below it, in GB (0: none, or not readable).
+        static double FolderGb(string dir)
+        {
+            long sum = 0;
+            try
+            {
+                if (!Directory.Exists(dir)) return 0;
+                // (The sizes come with the listing: no file is opened.)
+                foreach (FileInfo f in new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories)) sum += f.Length;
+            }
+            catch (Exception) { }
+            return sum / 1073741824.0;
+        }
+
+        // The card's driver: its version (NVIDIA's own numbering for an NVIDIA card) and date; a warning when it is
+        // over a year old.
+        static Row Driver(Card card)
+        {
+            string version = null, date = null;
+            try
+            {
+                using (RegistryKey cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (cls != null)
+                        foreach (string sub in cls.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (RegistryKey k = cls.OpenSubKey(sub))
+                                {
+                                    if (k == null || !string.Equals(Convert.ToString(k.GetValue("DriverDesc", "")).Trim(), card.Name.Trim(), StringComparison.OrdinalIgnoreCase)) continue;
+                                    version = Convert.ToString(k.GetValue("DriverVersion", ""));
+                                    date = Convert.ToString(k.GetValue("DriverDate", ""));
+                                    break;
+                                }
+                            }
+                            catch (Exception) { }
+                        }
+                }
+            }
+            catch (Exception) { }
+            if (string.IsNullOrEmpty(version)) return new Row("Graphics driver", true, "not known");
+            // NVIDIA: the last five digits of the Windows version, e.g. 32.0.15.6094 is 560.94.
+            string shown = version;
+            string digits = version.Replace(".", "");
+            if (card.Nvidia && digits.Length >= 5)
+            {
+                string last = digits.Substring(digits.Length - 5);
+                shown = last.Substring(0, 3) + "." + last.Substring(3) + " (" + version + ")";
+            }
+            DateTime when;
+            bool dated = DateTime.TryParseExact(date ?? "", new string[] { "M-d-yyyy", "MM-dd-yyyy" }, CultureInfo.InvariantCulture, DateTimeStyles.None, out when);
+            bool old = dated && when < DateTime.Now.AddYears(-1);
+            return new Row("Graphics driver", !old, card.Name + ": " + shown + (dated ? ", from " + when.ToString("yyyy-MM-dd") : "") +
+                (old ? ". Over a year old: DLSS, Frame Generation and the shader compiler improve with newer drivers; update it from the card maker's site." : ""));
+        }
+
+        // RAM free now, and the big programs that hold it.
+        static Row FreeRam()
+        {
+            double free = MemoryCheck.FreeRamGb();
+            if (free < 0) return new Row("Free RAM", true, "not known");
+            if (free >= FreeRamNeeded) return new Row("Free RAM", true, string.Format("{0:0.0} GB free", free));
+            string big = BigPrograms();
+            return new Row("Free RAM", false, string.Format(
+                "{0:0.0} GB of RAM free now. While playing, the game holds 14-21 GB of it; with under about 1 GB free Windows pages the game out: buildings vanish, textures blur, and about a fifth of the frames are lost.{1}",
+                free, big.Length > 0 ? " Close what you can of: " + big + "." : " Close browsers, Discord, compilers and other big programs."));
+        }
+
+        // Programs known to hold much RAM (browsers, chat, a Rust build, launchers), and any other of 1 GB or more,
+        // by their RAM in use, the biggest first.
+        static string BigPrograms()
+        {
+            Dictionary<string, string> known = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                { "chrome", "Chrome" }, { "msedge", "Edge" }, { "firefox", "Firefox" }, { "opera", "Opera" }, { "brave", "Brave" }, { "vivaldi", "Vivaldi" },
+                { "Discord", "Discord" }, { "cargo", "cargo/rustc" }, { "rustc", "cargo/rustc" }, { "link", "cargo/rustc" }, { "rust-analyzer", "rust-analyzer" },
+                { "Code", "VS Code" }, { "devenv", "Visual Studio" }, { "steamwebhelper", "Steam" }, { "steam", "Steam" }, { "ms-teams", "Teams" }, { "Teams", "Teams" },
+                { "slack", "Slack" }, { "Spotify", "Spotify" }, { "obs64", "OBS" }, { "EpicGamesLauncher", "Epic Games" }, { "Battle.net", "Battle.net" },
+            };
+            string[] system = { "System", "Registry", "Memory Compression", "Idle", "svchost", "dwm", "csrss", "MsMpEng", "explorer", "victory", "victory-diag", "Foxhound", "vmmem", "vmmemWSL" };
+            Dictionary<string, long> held = new Dictionary<string, long>();
+            foreach (Process p in Process.GetProcesses())
+            {
+                try
+                {
+                    string name = p.ProcessName;
+                    long ws = p.WorkingSet64;
+                    string label;
+                    if (!known.TryGetValue(name, out label))
+                    {
+                        if (Array.IndexOf(system, name) >= 0) continue;
+                        label = name;
+                    }
+                    long had;
+                    held[label] = (held.TryGetValue(label, out had) ? had : 0) + ws;
+                }
+                catch (Exception) { }
+                finally { p.Dispose(); }
+            }
+            List<KeyValuePair<string, long>> list = new List<KeyValuePair<string, long>>();
+            foreach (KeyValuePair<string, long> h in held)
+            {
+                bool isKnown = known.ContainsValue(h.Key);
+                if (h.Value >= (isKnown ? 300L << 20 : 1L << 30)) list.Add(h);
+            }
+            list.Sort(delegate(KeyValuePair<string, long> a, KeyValuePair<string, long> b) { return b.Value.CompareTo(a.Value); });
+            List<string> named = new List<string>();
+            for (int i = 0; i < list.Count && i < 6; i++) named.Add(string.Format("{0} ({1:0.0} GB)", list[i].Key, list[i].Value / 1073741824.0));
+            return string.Join(", ", named.ToArray());
+        }
+
+        // The rows as text: the ones amiss first (with what to do), then the rest. `all`: the fine ones in full too.
+        public static string Text(List<Row> rows, bool all)
+        {
+            StringBuilder b = new StringBuilder();
+            foreach (Row r in rows) if (!r.Ok) b.Append("[!] ").Append(r.Name).Append(": ").Append(r.Text).Append("\n\n");
+            List<string> fine = new List<string>();
+            foreach (Row r in rows)
+                if (r.Ok)
+                {
+                    if (all) b.Append("[ok] ").Append(r.Name).Append(": ").Append(r.Text).Append("\n");
+                    else fine.Add(r.Name);
+                }
+            if (!all && fine.Count > 0) b.Append("Fine: ").Append(string.Join(", ", fine.ToArray())).Append(".");
+            return b.ToString().TrimEnd();
         }
     }
 
@@ -807,7 +1055,7 @@ namespace Foxhound
         }
 
         // Windows' hardware-accelerated GPU scheduling, which DLSS Frame Generation needs: 1 on, 0 off, -1 not known.
-        static int GpuScheduling()
+        public static int GpuScheduling()
         {
             try
             {
@@ -1619,7 +1867,17 @@ namespace Foxhound
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
             };
-            Controls.AddRange(new Control[] { head, sub, recommend, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
+            // The prerequisites checklist, all of it (Play shows it only when something is amiss).
+            Button check = Theme.Button("Check this PC", false);
+            check.Location = new Point(x + w - 176 - 8 - 118 - 8 - 118, 22); check.Size = new Size(118, 30);
+            check.Enter += delegate { panel.Hint.Text = "The checklist Play goes through: AVX2, Microsoft's C++ runtime, free space on the game, cache and system drives, Windows' GPU scheduling, the graphics driver, the page file (RAM and page file at least 52 GB) and the RAM free now."; };
+            check.Click += delegate
+            {
+                List<Prereqs.Row> rows = Prereqs.Check(store, card, store.Get("game_exe", ""));
+                bool fine = !rows.Exists(delegate(Prereqs.Row r) { return !r.Ok; });
+                MessageBox.Show(this, Prereqs.Text(rows, true), "Foxhound: checklist", MessageBoxButtons.OK, fine ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            };
+            Controls.AddRange(new Control[] { head, sub, recommend, check, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
@@ -1808,8 +2066,14 @@ namespace Foxhound
             if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher."; return; }
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
-            string memory = MemoryCheck.Warning();
-            if (memory != null && MessageBox.Show(this, memory, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            // The prerequisites checklist (page file, free RAM, ...): shown when something is amiss (not for --prepare).
+            if (!prepareOnly)
+            {
+                List<Prereqs.Row> rows = Prereqs.Check(store, card, exe);
+                if (rows.Exists(delegate(Prereqs.Row r) { return !r.Ok; }) &&
+                    MessageBox.Show(this, "Before playing, this needs a look:\n\n" + Prereqs.Text(rows, false) + "\n\nPlay anyway?", "Foxhound: checklist",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            }
             bool fetchD3d12 = D3d12Check.Missing(here);
             if (fetchD3d12 && MessageBox.Show(this, D3d12Check.Question, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             {

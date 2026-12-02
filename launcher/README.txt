@@ -38,6 +38,10 @@ Start
    and Windows' GPU scheduling. It shows what it found and what it would
    set, and sets it only if you agree. Measured on one PC (RTX 4070 SUPER
    12 GB, 1440p); for other hardware its choices are rules, not tests.
+   Play first goes through a checklist of this PC and shows anything
+   amiss: AVX2, the C++ runtime, free disk space, GPU scheduling, the
+   driver, the page file, and the RAM free now (with the big programs to
+   close). "Check this PC" shows the whole list.
    - First time, and after an update of Foxhound: the title's shaders are
      translated behind a loading screen (2 to 5 minutes).
    - Every time: the pipelines earlier runs asked for are compiled (seconds;

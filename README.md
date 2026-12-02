@@ -129,6 +129,12 @@ copy's folder or .exe>` (see *Run*).
    `sl.interposer.dll`). A folder named `streamline` beside `Foxhound.exe` is found without asking. No other
    DLL is needed.
 
+   Before the game starts, **Play** goes through a checklist of this PC and shows anything amiss in one
+   window: AVX2, Microsoft's C++ runtime, free space on the game, cache and system drives, hardware-accelerated
+   GPU scheduling (for Frame Generation), the graphics driver's age, the page file (RAM and page file at least
+   52 GB, and whether it has a fixed size) and the RAM free now, naming the big programs to close (browsers,
+   Discord, a Rust build). **Check this PC** (top right) shows the whole list at any time.
+
 3. Behind a loading screen the launcher translates the title's shaders (2 to 5 minutes, once per version of
    foxhound) and compiles the pipelines earlier runs asked for (seconds; minutes after an update of foxhound or
    of the graphics driver). Then the game starts.
@@ -366,7 +372,7 @@ linked, and requests for them are closed without an answer.
   Windows 10 22H2.
 - **RAM and page file together at least 52 GB**, or a page file whose size Windows manages (the default). While
   the game runs the test PC commits about 48 GB in all; past Windows' limit the title stops ("Failed to
-  allocate ..."). The launcher warns before Play when the page file is off or too small, and says how to fix it.
+  allocate ..."). The launcher's checklist warns before Play when the page file is off or too small, and says how to fix it.
 - An NVIDIA GeForce RTX GPU with a recent driver for DLSS (RTX 40 or later for Frame Generation, with
   hardware-accelerated GPU scheduling on). Any Direct3D 12 GPU with shader model 6.6 and mesh shaders runs the
   layer without DLSS.
