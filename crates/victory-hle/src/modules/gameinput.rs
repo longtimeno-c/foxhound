@@ -582,6 +582,41 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+/// Whether a reading holds a button or key down.
+fn pressed(value: &Value) -> bool {
+    match value {
+        Value::Pad(pad) => pad.buttons != 0,
+        Value::Keys(keys) => !keys.is_empty(),
+    }
+}
+
+/// Seconds without a press after which the next one is logged.
+const QUIET_US: u64 = 5_000_000;
+/// When the last press reached a device (our clock, [`now`]; 0: none yet),
+/// and the presses since the last line.
+static LAST_PRESS: Mutex<(u64, u32)> = Mutex::new((0, 0));
+
+/// Logs a press (no button or key down before, one now) that comes after
+/// 5 s without any, so the log tells what the title waited for at its start
+/// screens: the player (a press, then the title moves on) or itself (it
+/// moves on with none). Presses closer together are only counted.
+fn note_press(device: usize, now: u64) {
+    let mut last = LAST_PRESS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (at, between) = *last;
+    if at == 0 || now.saturating_sub(at) >= QUIET_US {
+        tracing::info!(
+            device,
+            quiet_s = if at == 0 { now } else { now - at } / 1_000_000,
+            presses_before = between,
+            since_start_s = now / 1_000_000,
+            "input: a press reached the title's devices after a quiet spell"
+        );
+        *last = (now, 0);
+    } else {
+        *last = (now, between + 1);
+    }
+}
+
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
     START.elapsed().as_micros() as u64
@@ -727,6 +762,9 @@ impl State {
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
+            if pressed(&value) && !slot.history.back().is_some_and(|r| pressed(&r.value)) {
+                note_press(index, now);
+            }
             slot.sequence += 1;
             if slot.history.len() == HISTORY {
                 slot.history.pop_front();

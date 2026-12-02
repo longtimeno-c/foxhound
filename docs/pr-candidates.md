@@ -1,7 +1,7 @@
 # Upstream PR candidates behind switches
 
-Five open PRs from readmet3xt-lab/foxhound were triaged as "needs game testing before deciding". Each one is
-ported onto main behind a new switch that is **off by default**, so it can be A/B-tested with the game without a
+Open PRs from readmet3xt-lab/foxhound triaged as "needs game testing before deciding", plus #322 (skipped by the
+integration only because it was on by default) and #412 (newer than the triage). Each one is ported onto main behind a new switch that is **off by default**, so it can be A/B-tested with the game without a
 rebuild. With the switch off, the code does exactly what it did before the port. Each commit names its PR in an
 `Upstream:` line and credits the PR's author.
 
@@ -17,6 +17,7 @@ first, and the image file on disk is not changed.
 | #358 | `VICTORY_LEGACY_UI_1440P=1` | Fix HUD and menu scaling in the Series X 1440p profile |
 | #337 | `VICTORY_PRELUDES_WIDE=1` | perf(host): record state and upload preludes in parallel across lists |
 | #378 | `VICTORY_FACE_KERNELS=1` | Characters: the head blend-shape kernel made at first use, face kernels without LDS bounds |
+| #322 | `VICTORY_SWEEP_AHEAD=1` | Sweep behind the flights by default, and log slow sweeps |
 
 ## #404: card-steps list recorded on a thread of its own (`VICTORY_CARD_REC=1`)
 
@@ -174,3 +175,35 @@ dropped. The PR's diff touches four Rust sources only; no build scripts, network
 
 **What to watch in an A/B run:** faces and hair in cutscene close-ups, by eye. The first run with the switch
 translates the 25 face kernels again.
+
+## #322: the sweep behind the flights (`VICTORY_SWEEP_AHEAD=1`)
+
+By Kajcsi, from upstream VIctory c202260d (the switch) and VIctory-NVIDIA e90c7c88 (on by default, the slow-sweep
+line). The triage marked it "take behind a switch" and the integration skipped it only because the PR turned it on
+for everyone. The diff touches `host.rs` alone; no build scripts, network access or DLL loads.
+
+**What it does:** with the present sent ahead (`late_free_present`, stage 3 of the late wait, which the launcher's
+`VICTORY_RELAY=2` turns on), nothing else makes a moment with nothing in the air, so every 1.5 s a submission
+settled all flights for the once-a-second sweep of idle host objects. That settle stands the submitting thread until
+the card has run everything it was given. With the switch the sweep runs behind the flights instead. With
+`VICTORY_UPCOPY_CHECK=1` the settle stays, because that check needs the card at rest.
+
+**Why it should hold:** each part of the sweep lets go only of what no list holds, and drops it through `retire`,
+which waits for the submissions running. Since the PR was written, the sweep gained the idle chunk, list and prelude
+trims (`VICTORY_SCRATCH_IDLE_S`, `VICTORY_LIST_IDLE_S`); they take only what was given back after its submission
+ran, and retire it too.
+
+**Changes from the PR:**
+- **The switch** is off by default (the PR had it on, `=0` to turn off).
+- **The slow-sweep line** is in every build, switch or not: a sweep and its settle of 25 ms or more are logged, at
+  most one line in five seconds (the slowest since the last). It only reads the clock, and in a base run it shows
+  what each settle costs. Its parts include the newer trims.
+
+**Claimed gain:** no hard stutter every 1.5 s (a Series S session at 5 to 17 fps while the card's memory was
+short), played on a 4090; no before/after numbers.
+
+**Risk:** a part of the sweep that frees something a list in the air still uses. The PR argues each part, but does
+not prove it.
+
+**What to watch in an A/B run:** p99 and the frames over 50 ms a minute against `base`, and base's "a slow sweep"
+lines. Look for corruption or a device removal.

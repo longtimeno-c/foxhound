@@ -6,6 +6,8 @@ use crate::{Console, Unimplemented};
 
 #[path = "native_1440p.rs"]
 mod native_1440p;
+#[path = "skip_intro.rs"]
+mod skip_intro;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -339,6 +341,11 @@ pub fn run(
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // The startup intro movie skipped (VICTORY_SKIP_INTRO, off by default),
+    // only with the stock Bink DLL.
+    let interposed = victory_hle::bink::SkipIntro::new(&interposed, victory_hle::bink::asked(), || {
+        skip_intro::stock_in(title_dir)
+    });
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;

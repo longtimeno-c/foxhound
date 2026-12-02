@@ -101,9 +101,13 @@ $presets = [ordered]@{
     'ui-1440p'      = @{ VICTORY_LEGACY_UI_1440P = '1' }
     # #378, the head blend-shape mapping made at first use and face kernels without LDS bounds (a picture fix)
     'faces'         = @{ VICTORY_FACE_KERNELS = '1' }
+    # #322, the sweep behind the flights: no settle every 1.5 s with the relay (read the slow-sweep line and p99)
+    'sweep-ahead'   = @{ VICTORY_SWEEP_AHEAD = '1' }
     # docs/vram-textures.md: never-uploaded textures before looks again; textures shown elsewhere looked at for good
     'fresh-first'   = @{ VICTORY_FRESH_FIRST = '1' }
     'recheck-shown' = @{ VICTORY_RECHECK_SHOWN = '1' }
+    # docs/splash.md: the startup intro movie skipped (a boot-time change: compare the time to the first world frame)
+    'skip-intro'    = @{ VICTORY_SKIP_INTRO = '1' }
     # both, plus DLSS Performance's smaller scene targets (a different picture: compare with base at -Dlss performance)
     'vram-fit'      = @{ VICTORY_FRESH_FIRST = '1'; VICTORY_RECHECK_SHOWN = '1'; VICTORY_DLSS_MODE = 'performance' }
     # docs/dropped-draws.md: conversions and SCC as the console's ISA has them (ReVIctory a892756, 9c99926; translates every shader again once)
