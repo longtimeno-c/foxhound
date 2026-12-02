@@ -53,6 +53,77 @@ namespace Foxhound
         [DllImport("dxgi.dll")] public static extern int CreateDXGIFactory1([In] ref Guid iid, out IDxgiFactory1 factory);
     }
 
+    // The processes the launcher starts (victory.exe for the game and for preparing, and whatever those start)
+    // are put in one Windows job that ends them all when the launcher's process ends, however it ends: closed
+    // while preparing, ended in Task Manager or crashed. Before, a victory.exe left behind kept its ~27 GB of
+    // committed memory until it was found and ended by hand. Only the launcher's own children go in (not the
+    // launcher, so Explorer opened for the logs folder is left alone). The launcher's normal ways out end the
+    // game first and let a save finish (EndGame); this is the net under them. VICTORY_KILL_ON_CLOSE=0 in the
+    // launcher's environment: no job, as before. After ReVIctory 3e5cb1d (zeex64), re-written for this
+    // launcher.
+    static class KillOnClose
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct BasicLimits
+        {
+            public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass, SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct IoCounters { public ulong Reads, Writes, Others, ReadBytes, WriteBytes, OtherBytes; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct ExtendedLimits
+        {
+            public BasicLimits Basic;
+            public IoCounters Io;
+            public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+        }
+
+        const int ExtendedLimitInformation = 9;
+        const uint LimitKillOnJobClose = 0x2000;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
+        [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, ref ExtendedLimits info, uint size);
+        [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+        // The job's handle stays open for the launcher's lifetime: Windows closes it when the process ends,
+        // and that ends the job's processes.
+        static IntPtr job = IntPtr.Zero;
+        static bool tried;
+
+        static IntPtr Job()
+        {
+            if (tried) return job;
+            tried = true;
+            if (Environment.GetEnvironmentVariable("VICTORY_KILL_ON_CLOSE") == "0") return IntPtr.Zero;
+            IntPtr j = CreateJobObjectW(IntPtr.Zero, null);
+            if (j == IntPtr.Zero) return IntPtr.Zero;
+            ExtendedLimits info = new ExtendedLimits();
+            info.Basic.LimitFlags = LimitKillOnJobClose;
+            if (!SetInformationJobObject(j, ExtendedLimitInformation, ref info, (uint)Marshal.SizeOf(typeof(ExtendedLimits)))) return IntPtr.Zero;
+            job = j;
+            return job;
+        }
+
+        // Puts a process just started in the job; the processes it starts from then on are in it too. A failure
+        // (the process gone already, or jobs refused) leaves it outside, as before.
+        public static void Add(Process p)
+        {
+            try
+            {
+                IntPtr j = Job();
+                if (j != IntPtr.Zero) AssignProcessToJobObject(j, p.Handle);
+            }
+            catch (Exception) { }
+        }
+    }
+
     // DXGI's list of graphics adapters (only the calls the card choice makes; the others hold their
     // places in the interfaces' tables).
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -1913,6 +1984,7 @@ namespace Foxhound
                 p.ErrorDataReceived += on;
                 lock (gate) { w.WriteLine("> victory.exe " + arguments); }
                 p.Start();
+                KillOnClose.Add(p);
                 tool = p;
                 p.BeginOutputReadLine(); p.BeginErrorReadLine();
                 p.WaitForExit();
@@ -1972,6 +2044,7 @@ namespace Foxhound
                 p2.OutputDataReceived += on;
                 p2.ErrorDataReceived += on;
                 p2.Start();
+                KillOnClose.Add(p2);
                 p2.BeginOutputReadLine(); p2.BeginErrorReadLine();
                 game = p2;
                 SetPriority();
