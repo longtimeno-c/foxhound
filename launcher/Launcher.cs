@@ -865,9 +865,9 @@ namespace Foxhound
                     new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
                     "The rate the title is told to run at (its own setting is 30; its frame time, its limiter and its simulation step follow, so the game is not faster, only smoother). The layer needs about 26 ms a frame in gameplay on the tested PC, so 40 is near what it reaches and 60 is not reached yet; frames then come as fast as they are made. Frame Generation doubles what is shown. Experimental: with 60 fps and DLSS two runs stopped where the world first loads (\"Failed to allocate upload buffer\", issue #9); at 30 fps one PC did too, with its memory for programs (RAM and page file) nearly used up."),
                 new Opt("profile", "Profile", false, "1",
-                    new string[] { "1", "2", "3", "4" },
-                    new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
-                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\victory), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used."),
+                    new string[] { "1", "2", "3", "4", "chapters" },
+                    new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4", "Chapters (saves from the chapter library)" },
+                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\victory), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used. Chapters: the profile the Chapters button puts a chapter's saves in (data-chapters); the other profiles' saves are never touched by it."),
                 new Opt("priority", "Process priority", true, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
@@ -1025,6 +1025,8 @@ namespace Foxhound
                 env["VICTORY_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "data-profile" + profile);
                 env["VICTORY_GAMERTAG"] = "Player " + profile;
             }
+            // The Chapters profile: the chapter library's saves are put in its folder (ChapterLibrary).
+            if (profile == "chapters") env["VICTORY_DATA_DIR"] = ChapterLibrary.Data("data-chapters");
             env["VICTORY_LOG"] = s.Get("log", "full") == "warn" ? "warn" : "info";
             // Where minidumps go when VICTORY_DUMP=1 is among the further switches (off by default): beside the logs.
             env["VICTORY_DUMP_DIR"] = Path.Combine(Store.LogDir, "dumps");
@@ -1845,6 +1847,7 @@ namespace Foxhound
         IntPtr window = IntPtr.Zero;
         bool quitting;
         bool stopping;         // the launcher's "Stop the game" ended it
+        string chapterAsked;   // the Esc panel's "Play a chapter": put in and played once the game has ended
         Button play;
 
         string Victory { get { return Path.Combine(here, Settings.Diag(store) ? "victory-diag.exe" : "victory.exe"); } }
@@ -1908,9 +1911,13 @@ namespace Foxhound
             status.Location = new Point(x, y); status.Size = new Size(w, 34);
             y += 38;
             play = Theme.Button("Play", true);
-            play.Location = new Point(x, y); play.Size = new Size(200, 40);
+            play.Location = new Point(x, y); play.Size = new Size(140, 40);
             Button keys = Theme.Button("Controls", false);
-            keys.Location = new Point(x + 212, y + 3); keys.Width = 104;
+            keys.Location = new Point(x + 148, y + 3); keys.Width = 84;
+            // The chapter library (docs/esc-menu.md, stage 2).
+            Button chapters = Theme.Button("Chapters", false);
+            chapters.Location = new Point(x + 240, y + 3); chapters.Width = 84;
+            chapters.Click += delegate { ShowChapters(); };
             keys.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
             play.Click += delegate { if (game != null) StopGame(); else Play(); };
             Button shortcut = Theme.Button("Desktop shortcut", false);
@@ -1945,7 +1952,7 @@ namespace Foxhound
                 bool fine = !rows.Exists(delegate(Prereqs.Row r) { return !r.Ok; });
                 MessageBox.Show(this, Prereqs.Text(rows, true), "Foxhound: checklist", MessageBoxButtons.OK, fine ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
             };
-            Controls.AddRange(new Control[] { head, sub, recommend, safe, check, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
+            Controls.AddRange(new Control[] { head, sub, recommend, safe, check, panel, extraLabel, extraBox, status, play, keys, chapters, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
@@ -2435,6 +2442,11 @@ namespace Foxhound
                         string key = e.Data.Substring(12).Trim();
                         Ui(delegate { GameKey(key); });
                     }
+                    else if (e.Data.StartsWith("victory-chapter ", StringComparison.Ordinal))
+                    {
+                        string chapter = ChapterLibrary.Decode(e.Data.Substring(16).Trim());
+                        if (chapter.Length > 0) Ui(delegate { chapterAsked = chapter; });
+                    }
                     lock (w) { try { w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
                 };
                 p2.OutputDataReceived += on;
@@ -2501,6 +2513,14 @@ namespace Foxhound
                 int code = 0;
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
                 if (quitting) { Application.Exit(); return; }
+                if (chapterAsked != null)
+                {
+                    string chapter = chapterAsked;
+                    chapterAsked = null;
+                    BackToLauncher("The game ended for the chapter \"" + chapter + "\".");
+                    PlayChapter(chapter);
+                    return;
+                }
                 BackToLauncher(window == IntPtr.Zero
                     ? "The title ended before its window appeared (code " + code + ")." + LastError() + " The rest is at the end of the newest log (Logs)."
                     : "The title ended (code " + code + "). Log: " + Path.GetFileName(logPath));
@@ -2630,6 +2650,274 @@ namespace Foxhound
             EndGame(true);
             BackToLauncher("");
             Play();
+        }
+
+        // The Chapters window; a chapter chosen there is put in and played.
+        void ShowChapters()
+        {
+            string chosen;
+            using (ChaptersForm f = new ChaptersForm(Victory, game != null))
+            {
+                f.ShowDialog(this);
+                chosen = f.Chosen;
+            }
+            if (chosen != null) PlayChapter(chosen);
+        }
+
+        // A chapter of the library put into the Chapters profile's saves folder (victory.exe chapter-swap: the folder
+        // is copied to save-backups and compared first; Profiles 1-4 are never touched), then the game started on that
+        // profile. The Chapters window and the Esc panel have asked first.
+        void PlayChapter(string folder)
+        {
+            if (game != null || loading != null) { status.Text = "Quit the game first, then choose the chapter."; return; }
+            if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher."; return; }
+            string before = store.Get("profile", "1");
+            store.Set("profile", "chapters");
+            store.Set("extra", extraBox.Text.Replace("\r", ""));
+            Dictionary<string, string> env = Settings.Environment_(store, card);
+            string data;
+            if (!env.TryGetValue("VICTORY_DATA_DIR", out data)) data = ChapterLibrary.Data("data-chapters");
+            string output = "";
+            string refused = ChapterLibrary.OtherProfile(data);
+            bool ok = refused == null && ChapterLibrary.Swap(Victory, here, folder, data, out output);
+            if (refused != null) output = refused;
+            if (!ok)
+            {
+                store.Set("profile", before);
+                store.Save();
+                panel.Fill();
+                status.Text = "The chapter was not put in.";
+                MessageBox.Show(this, "The chapter \"" + folder + "\" was not put in:\n\n" + output.Trim(), "Foxhound: chapters", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            store.Save();
+            panel.Fill();
+            status.Text = "Chapter \"" + folder + "\" put in the Chapters profile (Profile list). Load it from the game's own load menu.";
+            Play();
+        }
+    }
+
+    // The chapter library (docs/esc-menu.md, stage 2): whole, unedited save containers the player keeps in
+    // %LOCALAPPDATA%\foxhound\chapters\<chapter>\. victory.exe lists it ("chapters") and puts a chapter into the
+    // Chapters profile ("chapter-swap"); the backup, the copy and their checks are in
+    // crates/victory-hle/src/chapters.rs, with tests. The launcher only starts those and shows what they say.
+    static class ChapterLibrary
+    {
+        public static readonly string Dir = Path.Combine(Store.Dir, "chapters");
+        public static readonly string Backups = Path.Combine(Store.Dir, "save-backups");
+
+        public class Entry
+        {
+            public string Folder, Name, Saves;
+            public DateTime Written;   // MinValue: not known
+        }
+
+        // A data folder of a profile under %LOCALAPPDATA%\victory.
+        public static string Data(string name)
+        {
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", name);
+        }
+
+        static readonly string[] Profiles = { "data", "data-profile2", "data-profile3", "data-profile4" };
+
+        // Why `data` may not take a chapter (a player profile's folder, e.g. by a VICTORY_DATA_DIR among the further
+        // switches); null: it may.
+        public static string OtherProfile(string data)
+        {
+            string full;
+            try { full = Path.GetFullPath(data).TrimEnd('\\'); }
+            catch (Exception) { return "The Chapters profile's data folder is not a folder: " + data; }
+            foreach (string p in Profiles)
+                if (string.Equals(full, Path.GetFullPath(Data(p)).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                    return "The Chapters profile would use " + full + ", a player profile's folder (is VICTORY_DATA_DIR among the further switches?). Chapters are only put in a folder of their own.";
+            return null;
+        }
+
+        public static string Question(string folder)
+        {
+            return "Play the chapter \"" + folder + "\"?\n\n" +
+                "Its saves are copied into the Chapters profile, a saves folder of its own (" + Data("data-chapters") + "). Profiles 1-4 are not touched.\n\n" +
+                "The Chapters profile's saves are first copied to\n" + Backups + "\nand compared; its story saves are then replaced by the chapter's.\n\n" +
+                "The game starts on the Chapters profile: load the chapter from the game's own load menu.";
+        }
+
+        // The Esc panel's folder name: %XX of its UTF-8 bytes undone.
+        public static string Decode(string text)
+        {
+            try { return Uri.UnescapeDataString(text); }
+            catch (Exception) { return ""; }
+        }
+
+        static string Quote(string s) { return "\"" + s.TrimEnd('\\') + "\""; }
+
+        // victory.exe with `arguments`; its output, both streams. Its exit code; -1 if it did not end in two minutes.
+        static int Run(string victory, string folder, string arguments, out string output)
+        {
+            ProcessStartInfo i = new ProcessStartInfo(victory, arguments);
+            i.UseShellExecute = false; i.CreateNoWindow = true;
+            i.RedirectStandardOutput = true; i.RedirectStandardError = true;
+            i.StandardOutputEncoding = Encoding.UTF8; i.StandardErrorEncoding = Encoding.UTF8;
+            i.WorkingDirectory = folder;
+            StringBuilder text = new StringBuilder();
+            object gate = new object();
+            try
+            {
+                using (Process p = new Process())
+                {
+                    p.StartInfo = i;
+                    DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
+                    {
+                        if (e.Data != null) lock (gate) text.AppendLine(e.Data);
+                    };
+                    p.OutputDataReceived += on;
+                    p.ErrorDataReceived += on;
+                    p.Start();
+                    p.BeginOutputReadLine(); p.BeginErrorReadLine();
+                    if (!p.WaitForExit(120000)) { try { p.Kill(); } catch (Exception) { } output = "victory.exe did not finish in two minutes."; return -1; }
+                    p.WaitForExit();
+                    lock (gate) output = text.ToString();
+                    return p.ExitCode;
+                }
+            }
+            catch (Exception e) { output = "victory.exe could not be started: " + e.Message; return -1; }
+        }
+
+        public static List<Entry> List(string victory, string folder, out string error)
+        {
+            List<Entry> found = new List<Entry>();
+            string output;
+            error = null;
+            if (Run(victory, folder, "chapters --dir " + Quote(Dir), out output) != 0) { error = output.Trim(); return found; }
+            foreach (string line in output.Split('\n'))
+            {
+                string[] f = line.TrimEnd('\r').Split('\t');
+                if (f.Length < 5 || f[0] != "chapter") continue;
+                Entry e = new Entry();
+                e.Folder = f[1]; e.Name = f[2]; e.Saves = f[4];
+                long secs;
+                e.Written = long.TryParse(f[3], out secs) ? new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(secs).ToLocalTime() : DateTime.MinValue;
+                found.Add(e);
+            }
+            return found;
+        }
+
+        // Puts chapter `chapter` into the saves folder under `data`, after a checked backup of it.
+        public static bool Swap(string victory, string folder, string chapter, string data, out string output)
+        {
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            string backup = Path.Combine(Backups, stamp);
+            for (int n = 2; Directory.Exists(backup); n++) backup = Path.Combine(Backups, stamp + "-" + n);
+            StringBuilder a = new StringBuilder("chapter-swap --chapter ");
+            a.Append(Quote(chapter)).Append(" --dir ").Append(Quote(Dir)).Append(" --data ").Append(Quote(data)).Append(" --backup ").Append(Quote(backup));
+            foreach (string p in Profiles) a.Append(" --like ").Append(Quote(Data(p)));
+            bool ok = Run(victory, folder, a.ToString(), out output) == 0;
+            try
+            {
+                Directory.CreateDirectory(Backups);
+                File.AppendAllText(Path.Combine(Backups, "chapters.log"), DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " chapter \"" + chapter + "\"" + (ok ? "" : " (not put in)") + "\r\n" + output.Replace("\r\n", "\n").Replace("\n", "\r\n") + "\r\n");
+            }
+            catch (Exception) { }
+            return ok;
+        }
+    }
+
+    // The Chapters window: the library's chapters (name, saves, date), "Play this chapter", and the folders.
+    class ChaptersForm : ScaledForm
+    {
+        public string Chosen;
+        readonly ListView list;
+        readonly Label note;
+        readonly string victory;
+        readonly bool running;
+        List<ChapterLibrary.Entry> entries = new List<ChapterLibrary.Entry>();
+
+        public ChaptersForm(string victory, bool running)
+        {
+            this.victory = victory;
+            this.running = running;
+            Text = "Foxhound: chapters";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Back;
+            AutoScaleMode = AutoScaleMode.None;
+            const int w = 620, x = 20;
+            Label head = Theme.Label("Chapters", Theme.Head, Theme.Text);
+            head.Location = new Point(x, 14);
+            Label how = new Label();
+            how.Font = Theme.Small; how.ForeColor = Theme.Dim; how.BackColor = Color.Transparent;
+            how.Location = new Point(x + 2, 52); how.Size = new Size(w, 64);
+            how.Text = "A chapter is a folder in the chapters folder holding whole, unedited save folders (SARC...~... with v1\\ inside), " +
+                "copied from a saves folder. A chapter.txt beside them may give a name (name = ...) and a place (order = 2). " +
+                "Playing one copies it into the Chapters profile, after a checked backup of that profile's saves; Profiles 1-4 are never touched. " +
+                "Then load it from the game's own load menu.";
+            list = new ListView();
+            list.View = View.Details; list.FullRowSelect = true; list.MultiSelect = false; list.HideSelection = false;
+            list.BackColor = Theme.Panel; list.ForeColor = Theme.Text; list.Font = Theme.Body; list.BorderStyle = BorderStyle.FixedSingle;
+            list.Location = new Point(x, 122); list.Size = new Size(w, 220);
+            list.Columns.Add("Chapter", 210);
+            list.Columns.Add("Saves", 270);
+            list.Columns.Add("Written", 120);
+            list.DoubleClick += delegate { Choose(); };
+            note = Theme.Label("", Theme.Small, Theme.Accent);
+            note.Location = new Point(x, 348);
+            int by = 372;
+            Button play = Theme.Button("Play this chapter", true);
+            play.Location = new Point(x, by); play.Size = new Size(160, 36);
+            play.Click += delegate { Choose(); };
+            Button open = Theme.Button("Open chapters folder", false);
+            open.Location = new Point(x + 170, by + 1); open.Width = 160;
+            open.Click += delegate { OpenFolder(ChapterLibrary.Dir); };
+            Button backups = Theme.Button("Backups", false);
+            backups.Location = new Point(x + 340, by + 1); backups.Width = 84;
+            backups.Click += delegate { OpenFolder(ChapterLibrary.Backups); };
+            Button again = Theme.Button("Refresh", false);
+            again.Location = new Point(x + 432, by + 1); again.Width = 84;
+            again.Click += delegate { Fill(); };
+            Button close = Theme.Button("Close", false);
+            close.Location = new Point(x + w - 96, by + 1); close.Width = 96;
+            close.Click += delegate { Close(); };
+            Controls.AddRange(new Control[] { head, how, list, note, play, open, backups, again, close });
+            ClientSize = new Size(w + 2 * x, by + 36 + 18);
+            AcceptButton = play; CancelButton = close;
+            Shown += delegate { Fill(); };
+        }
+
+        static void OpenFolder(string dir)
+        {
+            try { Directory.CreateDirectory(dir); Process.Start("explorer.exe", "\"" + dir + "\""); }
+            catch (Exception) { }
+        }
+
+        void Fill()
+        {
+            Cursor = Cursors.WaitCursor;
+            string error;
+            entries = ChapterLibrary.List(victory, Path.GetDirectoryName(victory), out error);
+            Cursor = Cursors.Default;
+            list.Items.Clear();
+            foreach (ChapterLibrary.Entry e in entries)
+            {
+                ListViewItem item = new ListViewItem(e.Name);
+                item.SubItems.Add(e.Saves);
+                item.SubItems.Add(e.Written == DateTime.MinValue ? "" : e.Written.ToString("yyyy-MM-dd HH:mm"));
+                list.Items.Add(item);
+            }
+            if (list.Items.Count > 0) list.Items[0].Selected = true;
+            note.Text = error != null ? "The library could not be read: " + error
+                : entries.Count == 0 ? "No chapters yet: put a chapter's save folders into a folder of its own in the chapters folder (Open chapters folder)."
+                : running ? "The game is running: quit it first to play a chapter."
+                : entries.Count + (entries.Count == 1 ? " chapter." : " chapters.");
+        }
+
+        void Choose()
+        {
+            if (list.SelectedIndices.Count == 0 || list.SelectedIndices[0] >= entries.Count) return;
+            if (running) { note.Text = "The game is running: quit it first to play a chapter."; return; }
+            ChapterLibrary.Entry e = entries[list.SelectedIndices[0]];
+            if (MessageBox.Show(this, ChapterLibrary.Question(e.Name), "Foxhound: chapters", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            Chosen = e.Folder;
+            Close();
         }
     }
 
