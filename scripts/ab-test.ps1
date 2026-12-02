@@ -109,6 +109,8 @@ $presets = [ordered]@{
     # docs/vram-textures.md: never-uploaded textures before looks again; textures shown elsewhere looked at for good
     'fresh-first'   = @{ VICTORY_FRESH_FIRST = '1' }
     'recheck-shown' = @{ VICTORY_RECHECK_SHOWN = '1' }
+    # both, plus DLSS Performance's smaller scene targets (a different picture: compare with base at -Dlss performance)
+    'vram-fit'      = @{ VICTORY_FRESH_FIRST = '1'; VICTORY_RECHECK_SHOWN = '1'; VICTORY_DLSS_MODE = 'performance' }
     # docs/splash.md: the startup intro movie skipped (a boot-time change: compare the time to the first world frame)
     'skip-intro'    = @{ VICTORY_SKIP_INTRO = '1' }
     # docs/revictory-ports.md (ports2): write-watch ranges joined only under 512 KiB apart, on every asking
@@ -121,8 +123,6 @@ $presets = [ordered]@{
     'wide-latch'    = @{ VICTORY_WIDE_LATCH = '1' }
     # docs/revictory-ports.md: cube array reads as cube arrays (a picture fix in reflections: look, don't time; retranslates)
     'cube-arrays'   = @{ VICTORY_CUBE_ARRAYS = '1' }
-    # both, plus DLSS Performance's smaller scene targets (a different picture: compare with base at -Dlss performance)
-    'vram-fit'      = @{ VICTORY_FRESH_FIRST = '1'; VICTORY_RECHECK_SHOWN = '1'; VICTORY_DLSS_MODE = 'performance' }
     # docs/dropped-draws.md: conversions and SCC as the console's ISA has them (ReVIctory a892756, 9c99926; translates every shader again once)
     'isa-exact'     = @{ VICTORY_ISA_EXACT = '1' }
     # docs/revictory-ports.md (submit): the title's cache-flush list in the call of the lists around it (ReVIctory 59143e2)

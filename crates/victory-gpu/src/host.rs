@@ -589,7 +589,6 @@ struct SlowSweep {
     parts: String,
 }
 
-
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
