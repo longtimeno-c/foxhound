@@ -69,8 +69,38 @@ impl Placed {
         self.from.is_some()
     }
 
+    /// Whether the copy's bytes are the title's own although flights in the
+    /// air (`written`) may write them ([`placed_is_titles`]): the destination
+    /// by what flights declare and what has landed there, and the source
+    /// either not declared or the title's by the rule for fills
+    /// (`super::fill_is_titles`).
+    pub(super) fn titles(&self, written: &[(usize, usize)]) -> bool {
+        placed_is_titles(self.dst, self.len, touches(written, self.dst, self.dst + self.len))
+            && (!touches(written, self.src, self.src + self.len) || super::fill_is_titles(self.src, self.len))
+    }
+
+    /// Notes a copy taken for the title's own ([`Placed::titles`]), at a
+    /// power-of-two count.
+    pub(super) fn taken(&self) {
+        static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                dst = format_args!("{:#x}", self.dst),
+                src = format_args!("{:#x}", self.src),
+                len = self.len,
+                "a copy at its place taken for the title's own under flights' declared writes: what reads it on \
+                 the CPU does not wait for them (VICTORY_PLACED_TITLE)"
+            );
+        }
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
+        if self.titles(written) {
+            return Waits::No;
+        }
         let source = touches(written, self.src, self.src + self.len);
         if source && self.from.is_some() {
             return Waits::Yes;
@@ -83,10 +113,14 @@ impl Placed {
 
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
-    /// source or destination), title memory at the destination does. Gives
-    /// the bytes if it took them.
-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
-        if !free && self.from.is_none() {
+    /// source or destination) or `titles` ([`Placed::titles`]), title memory
+    /// at the destination does. Gives the bytes if it took them and the
+    /// destination's reference is to take them too (`free` alone: with
+    /// flights in the air the reference is left to this submission's landing,
+    /// so that a flight ahead of it does not find the bytes from before the
+    /// copy to differ from it and put them back).
+    pub(super) fn prepare(&self, free: bool, titles: bool) -> Option<Vec<u8>> {
+        if !free && !titles && self.from.is_none() {
             return None;
         }
         let mut bytes = vec![0u8; self.len];
@@ -96,15 +130,57 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
-        if !free {
+        if !free && !titles {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
+        if !free {
+            return None;
+        }
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
     }
+}
+
+/// Whether a copy at its place in a list into bytes that flights in the air
+/// may write is taken for the title's own: title memory takes it at
+/// submission, as with nothing in the air, and the steps of the submission
+/// that read its destination on the CPU do not wait for the flights
+/// (`VICTORY_PLACED_TITLE=1`; off by default). After Leila patch 0010
+/// (tshadofr/Leila).
+///
+/// The title copies a few hundred bytes of constants a frame into its ring,
+/// in the heap that the skinning passes declare written as a whole, and fills
+/// a constant buffer from them in the same submission. The copy was left to
+/// the card alone, so the fill stood until every flight had landed (Leila
+/// measured 30 to 52 ms a frame of the submitting thread on an RTX 2060 SUPER,
+/// the frame line's "title memory read ... a fill of upload memory").
+///
+/// Only copies of 64 KiB or less. `declared`: whether a flight in the air
+/// declares the destination at all. Where none does, nothing in the air can
+/// write it, so only the copy's source is in question
+/// (`super::fill_is_titles`, `VICTORY_FILL_TITLE`). Where one does, the
+/// destination counts as the title's while no shader's write went into it in
+/// the last 600 frames. `VICTORY_PLACED_UNDECLARED=0`: the last 600 frames
+/// asked of every destination.
+///
+/// The reference of the destination's host copy is left as it is (it takes
+/// the bytes when this submission lands, [`Placed::prepare`]): a flight ahead
+/// of it, whose snapshot holds the bytes from before the copy, finds them
+/// equal to the reference and puts nothing over the copy in title memory.
+///
+/// What can go wrong: a flight in the air whose shader does write those
+/// bytes, for the first time in 600 frames, lands after the copy was taken:
+/// title memory holds its bytes, not the copy's, until this submission lands
+/// (the card has them in the right order all along). That is the class of the
+/// skin and dark-water noise seen with `VICTORY_PLACED_READS`.
+pub(super) fn placed_is_titles(dst: usize, len: usize, declared: bool) -> bool {
+    const SMALL: usize = 64 << 10;
+    crate::asked_for!("VICTORY_PLACED_TITLE")
+        && len <= SMALL
+        && (!declared && crate::toggled!("VICTORY_PLACED_UNDECLARED") || !crate::watch::landed_lately(dst, len, 600))
 }
 
 /// Whether a copy waits for flights before its submission is prepared: not;
