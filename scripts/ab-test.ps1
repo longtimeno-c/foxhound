@@ -68,6 +68,15 @@ $presets = [ordered]@{
     # builds also the address-space walk behind the memory map line. Both cost time themselves: read memory
     # with it, never frame times
     'memory-map'    = @{ VICTORY_MEMORY_MAP = '1' }
+    # Host memory (docs/memory-commit.md), each with the cheap host memory line a minute (VICTORY_RAM_LINE):
+    # what the process holds and what each switch let go. Compare process commit and frame times with base
+    'ram-line'      = @{ VICTORY_RAM_LINE = '1' }
+    'list-idle'     = @{ VICTORY_RAM_LINE = '1'; VICTORY_LIST_IDLE_S = '30' }
+    'scratch-idle'  = @{ VICTORY_RAM_LINE = '1'; VICTORY_SCRATCH_IDLE_S = '30' }
+    'alloc-match'   = @{ VICTORY_RAM_LINE = '1'; VICTORY_ALLOCATOR_MATCH = '1' }
+    'ram-keep'      = @{ VICTORY_RAM_LINE = '1'; VICTORY_RAM_KEEP_S = '30' }
+    'window-1m'     = @{ VICTORY_RAM_LINE = '1'; VICTORY_WINDOW_KB = '1024' }
+    'ram-lean'      = @{ VICTORY_RAM_LINE = '1'; VICTORY_LIST_IDLE_S = '30'; VICTORY_SCRATCH_IDLE_S = '30'; VICTORY_ALLOCATOR_MATCH = '1'; VICTORY_RAM_KEEP_S = '30'; VICTORY_WINDOW_KB = '1024' }
     # Upstream PR candidates (docs/pr-candidates.md), off by default until measured:
     # #404, the list of steps done on the card recorded on a thread of its own
     'card-rec'      = @{ VICTORY_CARD_REC = '1' }
