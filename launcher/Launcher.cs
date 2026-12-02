@@ -184,7 +184,7 @@ namespace Foxhound
         public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "foxhound");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
-        static string File_ { get { return Path.Combine(Dir, "launcher.ini"); } }
+        public static string File_ { get { return Path.Combine(Dir, "launcher.ini"); } }
 
         public static Store Load()
         {
@@ -1867,6 +1867,11 @@ namespace Foxhound
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
             };
+            // "Safe settings" (after ReVIctory 3e5cb1d, written anew): the tested choices, no further switches.
+            Button safe = Theme.Button("Safe settings", false);
+            safe.Location = new Point(x + w - 176 - 8 - 118, 22); safe.Size = new Size(118, 30);
+            safe.Enter += delegate { panel.Hint.Text = "Puts every list back to its tested choice and clears the further switches, for when an experiment went wrong. launcher.ini is copied first (launcher-<time>.ini.bak beside it). The game, Streamline and cache folders, the profile and the controls stay."; };
+            safe.Click += delegate { SafeSettings(); };
             // The prerequisites checklist, all of it (Play shows it only when something is amiss).
             Button check = Theme.Button("Check this PC", false);
             check.Location = new Point(x + w - 176 - 8 - 118 - 8 - 118, 22); check.Size = new Size(118, 30);
@@ -1877,7 +1882,7 @@ namespace Foxhound
                 bool fine = !rows.Exists(delegate(Prereqs.Row r) { return !r.Ok; });
                 MessageBox.Show(this, Prereqs.Text(rows, true), "Foxhound: checklist", MessageBoxButtons.OK, fine ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
             };
-            Controls.AddRange(new Control[] { head, sub, recommend, check, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
+            Controls.AddRange(new Control[] { head, sub, recommend, safe, check, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
@@ -1891,6 +1896,57 @@ namespace Foxhound
             };
             ShowPaths();
             panel.Fill();
+        }
+
+        // The "Safe settings" button: launcher.ini copied aside, then every list at its tested choice (Opt.Otherwise; the
+        // Series S profile under 11 GB of card memory, as at the first start) and no further switches. The game,
+        // Streamline and cache folders, the profile and the controls are kept.
+        void SafeSettings()
+        {
+            store.Set("extra", extraBox.Text.Replace("\r", ""));
+            store.Save();
+            Opt[] options = Settings.Options(card);
+            StringBuilder changes = new StringBuilder();
+            foreach (Opt o in options)
+            {
+                if (o.Key == "profile") continue;
+                string to = SafeValue(o);
+                int from = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise)), at = Array.IndexOf(o.Values, to);
+                if (from != at && at >= 0) changes.Append(o.Label).Append(": ").Append(o.Names[at]).Append("   (now: ").Append(from < 0 ? "?" : o.Names[from]).Append(")\n");
+            }
+            string extra = store.Get("extra", "").Trim();
+            if (extra.Length > 0) changes.Append("Further switches cleared:\n").Append(extra).Append("\n");
+            if (changes.Length == 0)
+            {
+                MessageBox.Show(this, "The settings are the safe ones already.", "Safe settings", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string backup = Path.Combine(Store.Dir, "launcher-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".ini.bak");
+            if (MessageBox.Show(this, "Back to the tested settings:\n\n" + changes + "\nThe game, Streamline and cache folders, the profile and the controls stay. launcher.ini is copied to\n" + backup + "\nfirst (rename it back to launcher.ini to undo).\n\nGo ahead?",
+                    "Safe settings", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+            try { File.Copy(Store.File_, backup, false); }
+            catch (Exception e)
+            {
+                if (File.Exists(Store.File_))
+                {
+                    MessageBox.Show(this, "launcher.ini could not be copied (" + e.Message + "). Nothing was changed.", "Safe settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            foreach (Opt o in options) if (o.Key != "profile") store.Set(o.Key, SafeValue(o));
+            store.Set("extra", "");
+            extraBox.Text = "";
+            store.Save();
+            panel.Fill();
+            status.Text = "Safe settings set. The old ones are in " + Path.GetFileName(backup) + ".";
+        }
+
+        string SafeValue(Opt o)
+        {
+            if (o.Key == "resolution" && card.Gb > 0 && card.Gb < 11) return "1080";
+            if (o.Key == "dlss" && Settings.StreamlineDir(store).Length == 0) return "off";
+            return o.Otherwise;
         }
 
         TextBox PathRow(string label, int x, int y, int w, Action pick)

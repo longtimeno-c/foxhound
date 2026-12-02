@@ -133,7 +133,9 @@ copy's folder or .exe>` (see *Run*).
    window: AVX2, Microsoft's C++ runtime, free space on the game, cache and system drives, hardware-accelerated
    GPU scheduling (for Frame Generation), the graphics driver's age, the page file (RAM and page file at least
    52 GB, and whether it has a fixed size) and the RAM free now, naming the big programs to close (browsers,
-   Discord, a Rust build). **Check this PC** (top right) shows the whole list at any time.
+   Discord, a Rust build). **Check this PC** (top right) shows the whole list at any time. **Safe settings**
+   puts every list back to its tested choice and clears the further switches, after copying `launcher.ini` to
+   `launcher-<time>.ini.bak` beside it.
 
 3. Behind a loading screen the launcher translates the title's shaders (2 to 5 minutes, once per version of
    foxhound) and compiles the pipelines earlier runs asked for (seconds; minutes after an update of foxhound or
