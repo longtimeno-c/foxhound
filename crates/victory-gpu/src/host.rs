@@ -10739,9 +10739,9 @@ impl Batch {
             due.len(),
             move |i| due[i].refresh(),
             spans.len(),
-            32,
+            if crate::shadow::refresh_min() { 128 } else { 32 },
             move |start, end| {
-                let mut need = [0usize; 32];
+                let mut need = [0usize; 128];
                 let mut need_len = 0usize;
                 let mut skipped = 0u64;
                 if many {
@@ -10810,9 +10810,19 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
+        // With `VICTORY_REFRESH_MIN`: those known to copy nothing are left out first, with one
+        // take of the journal for all of them (as the refreshes of copies do), not one take per
+        // copy on the helpers (upstream ffba3b7). Without it, each helper asks for its copy.
+        let sifted = crate::shadow::refresh_min();
+        let due: Vec<_> = if sifted {
+            let j = (!journal_short()).then(crate::watch::read_journal);
+            due.into_iter().filter(|(shadow, from, to)| !nothing_new_with(shadow, j.as_ref(), *from, *to - *from)).collect()
+        } else {
+            due
+        };
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
+            if sifted || !shadow.nothing_new(*from, *to - *from) {
                 Self::update(shadow, *from, *to);
             }
         });
@@ -10925,9 +10935,9 @@ impl Batch {
                     0,
                     |_| {},
                     refreshes.len(),
-                    32,
+                    if crate::shadow::refresh_min() { 128 } else { 32 },
                     move |start, end| {
-                        let mut need = [0usize; 32];
+                        let mut need = [0usize; 128];
                         let mut need_len = 0usize;
                         let mut skipped = 0u64;
                         if many {

@@ -178,6 +178,8 @@ $presets = [ordered]@{
     'lock-trim'     = @{ VICTORY_LOCK_TRIM = '1' }
     # docs/upstream-083.md (upstream a22f620, 70abcab, 20ee694, 1cbf91b): shader writes leave out GPU read-only title memory, with the guard (on by default upstream since d060d17)
     'ro-skip'       = @{ VICTORY_GPU_RO_SKIP = '1'; VICTORY_GPU_RO_GUARD = '1' }
+    # docs/upstream-083.md (upstream 1902202, #367 refresh half, + ffba3b7): refreshes confirm unchanged copies without their lock
+    'refresh-min'   = @{ VICTORY_REFRESH_MIN = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

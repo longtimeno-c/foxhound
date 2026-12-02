@@ -1281,7 +1281,34 @@ pub(crate) fn read_journal() -> JournalRead {
     JournalRead(journal())
 }
 
-pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+/// Whether nothing in `[start, end)` was written after `min_taken`, a lower bound of every page's
+/// copy stamp (`VICTORY_REFRESH_MIN`, [`crate::shadow::refresh_min`]): no lock of the copy's own.
+pub(crate) fn nothing_new_min(j: &JournalRead, start: usize, end: usize, min_taken: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    let j = &*j.0;
+    if !known && !j.ahead_contains(first, last) {
+        return false;
+    }
+    if last.saturating_sub(first) <= 8 {
+        for page in first..last {
+            if let Some(&write) = j.written_fast.get(&page)
+                && write > min_taken
+            {
+                return false;
+            }
+        }
+        true
+    } else {
+        j.written.range(first..last).all(|(_, &write)| write <= min_taken)
+    }
+}
+
+pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, all_taken: bool) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1296,10 +1323,12 @@ pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: us
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
+    if !(all_taken || ranged != 0 || taken.iter().all(|&at| at != 0)) {
         return false;
     }
-    if last.saturating_sub(first) <= 4 {
+    // (Per page up to 8 with `VICTORY_REFRESH_MIN`, 4 as before without.)
+    let few = if crate::shadow::refresh_min() { 8 } else { 4 };
+    if last.saturating_sub(first) <= few {
         for page in first..last {
             if let Some(&write) = j.written_fast.get(&page)
                 && write > taken[page - first].max(ranged)
