@@ -479,6 +479,9 @@ build of foxhound and per set of switches: 2-4 minutes) and `victory.exe warm` (
 asked for, compiled by the GPU driver: seconds, or minutes after a new build or driver). It runs both with the
 switches of the run itself; translations made with other switches are not found by the run. Runs write down every
 pipeline the title makes (`VICTORY_PIPELINE_BOOK=1`), so a scene stutters at most the first time it is ever seen.
+The first full warm-up takes about 30 minutes on an 8-core processor; the launcher's "Pipeline warm-up" setting
+limits it, Skip keeps what is made, and later starts go on where it stopped ([docs/boot.md](docs/boot.md)). Quit with
+Alt+F4 or F1's Quit, not the Task Manager: the lists of pipelines drawn with are saved at exit.
 
 The NVIDIA driver keeps its compiled pipelines **per program path**: a build run from another folder starts cold.
 
@@ -512,6 +515,9 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_CARD_REC` | off | `1`: the list of steps done on the card (`VICTORY_CARD_STEPS`) is recorded and closed by a thread of its own while the submitting thread goes on; waited for before the lists are sent. Upstream PR #404, not measured here yet ([docs/pr-candidates.md](docs/pr-candidates.md)) |
 | `VICTORY_TEXTURE_BLIND_ONCE` | off | `1`: a guarded texture the guard saw no write to is hashed at most once a frame while the hash finds it unchanged, not at every submission that uses it; a write the guard misses may then show one frame late. Upstream PR #287, not measured here yet ([docs/pr-candidates.md](docs/pr-candidates.md)) |
 | `VICTORY_PRELUDES_WIDE` | off | `1`: a submission's preludes (the small lists in front of the title's) are recorded side by side on the helper threads once all are worked out, by the submitting thread or, with `VICTORY_PREP_SPLIT=1`, by the sender. Upstream PR #337 adapted, not measured here yet ([docs/pr-candidates.md](docs/pr-candidates.md)) |
+| `VICTORY_QUIT_KEY`, `VICTORY_ALT_F4` | unset, on | Alt+F4 in the game window, and the key `VICTORY_QUIT_KEY` names (`F12`, `ctrl+shift+q`, `0x7B`), end the title as its close button does: suspend routines, a game save under way let finish, pipelines saved ([docs/boot.md](docs/boot.md)) |
+| `VICTORY_WARM_WAITED_FIRST` | off | `1`: `victory warm` makes the pipelines a run waits for (compute, passes over the screen) right after those earlier runs drew with. Not measured yet ([docs/boot.md](docs/boot.md)) |
+| `VICTORY_EARLY_LIST_SAVE` | off | `1`: under memory pressure the list of pipelines drawn with is still saved every 20 s while the library's save waits 600 s, so a run ended from outside keeps it. Not measured yet ([docs/boot.md](docs/boot.md)) |
 | `VICTORY_BUFFERS_AHEAD` | 4096 (in the code) | buffers of 64 KiB made by a background thread before the title asks for thousands of them in one frame (`0`: each made when asked for) |
 | `VICTORY_VRAM_BUDGET_MB` | launcher: "VRAM limit" | the most video memory the layer plans with (not given: what Windows reports) |
 | `VICTORY_LDS_BOUNDS` | on (in the code) | compute programs' reads outside their shared memory give 0 and writes are dropped, as on the console (`0`: as before) |
