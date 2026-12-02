@@ -5090,6 +5090,7 @@ mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
+mod textbox;
 mod place;
 mod plan;
 pub(crate) mod present_aside;
@@ -11450,6 +11451,8 @@ struct Presenter {
     presents_tearing: bool,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// The box `crate::overlay` asks for (the Esc panel).
+    textbox: textbox::TextBox,
 }
 
 /// Whether the swap chain may show a frame at once rather than at the next
@@ -12315,6 +12318,7 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            p.textbox.draw(self, copy, &back, (width, height), format);
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -12507,6 +12511,7 @@ impl Host {
                 presents_tearing: tearing,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                textbox: textbox::TextBox::new(),
             })
         }
     }

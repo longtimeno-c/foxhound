@@ -14,6 +14,7 @@ pub mod audio;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
+pub mod esc_panel;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]

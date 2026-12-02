@@ -60,6 +60,7 @@ mod land;
 mod lean;
 pub mod list;
 pub mod object;
+pub mod overlay;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;

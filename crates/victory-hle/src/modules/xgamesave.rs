@@ -436,6 +436,7 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        note_opened(&root);
         let _saves = saves_lock();
         containers(&root); // converts old containers now
         Ok(Provider { root })
@@ -452,6 +453,112 @@ impl Provider {
             dir: container_dir(&self.root, name),
         }
     }
+}
+
+/// The provider folders the title opened, the latest last: the Esc panel
+/// (`esc_panel`) lists the saves of the latest.
+static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn note_opened(root: &Path) {
+    let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    opened.retain(|r| r != root);
+    opened.push(root.to_owned());
+}
+
+/// A save container as the Esc panel lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Listed {
+    /// The container's exact name (`SARC0015`).
+    pub(crate) name: String,
+    /// The name the title gave it, from its header blob (`(Autosave) Prologue`).
+    pub(crate) title: String,
+    /// When its newest version was written.
+    pub(crate) written: Option<std::time::SystemTime>,
+    /// A folder of the old one-file-per-blob layout, such as a save copied in
+    /// by hand; the title sees it once it opens its saves again.
+    pub(crate) copied_in: bool,
+}
+
+/// The latest provider folder the title opened, and its containers, newest
+/// first. Only reads: nothing is converted, removed or locked, so a save being
+/// written is at worst listed as its version before.
+pub(crate) fn listed() -> Option<(PathBuf, Vec<Listed>)> {
+    let root = OPENED.lock().unwrap_or_else(|e| e.into_inner()).last()?.clone();
+    Some((root.clone(), listed_in(&root)))
+}
+
+fn listed_in(root: &Path) -> Vec<Listed> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) || file.ends_with(".gone") {
+            continue;
+        }
+        if file.contains('~') {
+            if let Some(listed) = listed_versioned(&entry.path()) {
+                out.push(listed);
+            }
+        } else if let Some(name) = decode(&file) {
+            let header = std::fs::read(entry.path().join(file_name("Save Game Header")));
+            out.push(Listed {
+                title: header.ok().and_then(|b| header_title(&b)).unwrap_or_else(|| name.clone()),
+                name,
+                written: entry.metadata().and_then(|m| m.modified()).ok(),
+                copied_in: true,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.written.cmp(&a.written).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// The newest readable version of the container in `dir`, read only.
+fn listed_versioned(dir: &Path) -> Option<Listed> {
+    let mut numbers: Vec<u64> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| version_number(&e.file_name().to_string_lossy()))
+        .collect();
+    numbers.sort_unstable_by(|a, b| b.cmp(a));
+    numbers.into_iter().find_map(|n| {
+        let version = dir.join(format!("v{n}"));
+        let (name, _, blobs) = load(&version).ok()??;
+        let header = blobs.iter().position(|b| b.contains("Header"));
+        let header = header.and_then(|i| std::fs::read(version.join(i.to_string())).ok());
+        Some(Listed {
+            title: header.and_then(|b| header_title(&b)).unwrap_or_else(|| name.clone()),
+            name,
+            // (The time the title is told, `report`.)
+            written: std::fs::metadata(version.join(MANIFEST)).and_then(|m| m.modified()).ok(),
+            copied_in: false,
+        })
+    })
+}
+
+/// The save's name in a header blob: its longest run of printable UTF-16
+/// characters of the Latin-1 range, three or more. (The title writes it as UTF-16 in the plain
+/// header; the save's data stays unread.)
+fn header_title(bytes: &[u8]) -> Option<String> {
+    let mut best = String::new();
+    for start in 0..2.min(bytes.len()) {
+        let mut run = String::new();
+        let units = bytes[start..].chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]]));
+        for unit in units.chain(std::iter::once(0)) {
+            match char::from_u32(u32::from(unit)) {
+                // Latin letters only: hashes beside the name read as other scripts.
+                Some(c) if (0x20..0x7F).contains(&unit) || (0xA0..=0xFF).contains(&unit) => run.push(c),
+                _ => {
+                    if run.chars().count() > best.chars().count() {
+                        best = std::mem::take(&mut run);
+                    }
+                    run.clear();
+                }
+            }
+        }
+    }
+    let best = best.trim().to_owned();
+    (best.chars().count() >= 3).then_some(best)
 }
 
 /// Quota left under a provider's root, or less if the host disk is fuller.
@@ -1230,6 +1337,46 @@ mod tests {
             expected.sort();
             assert_eq!(read, expected, "{container}");
         }
+    }
+
+    /// A header blob as the title writes one: some numbers, then the save's
+    /// name in UTF-16.
+    fn header(name: &str) -> Vec<u8> {
+        let mut out = vec![6, 0, 0, 0, 0xF0, 0x3B, 0x03, 0x00, 0xA1, 0xB2, 0xC3, 0xD4];
+        out.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+        out.extend([0; 8]);
+        out
+    }
+
+    #[test]
+    fn saves_are_listed_by_their_names_newest_first_without_a_change() {
+        assert_eq!(header_title(&header("(Autosave) Prologue")).as_deref(), Some("(Autosave) Prologue"));
+        assert_eq!(header_title(&[1, 2, 3]), None);
+        assert_eq!(header_title(&[]), None);
+        let saves = tempfile::tempdir().unwrap();
+        let root = saves.path().to_owned();
+        let story = container_dir(&root, "SARC0015");
+        let head = header("Chapter Two");
+        let blobs = [("Save Game Data", Source::Data(b"x")), ("Save Game Header", Source::Data(&head))];
+        commit(&story, 1, "SARC0015", "SARC0015", &blobs).unwrap();
+        commit(&story, 2, "SARC0015", "SARC0015", &blobs).unwrap();
+        std::fs::create_dir_all(story.join("v3.new")).unwrap();
+        let copied = root.join("SARC0002");
+        std::fs::create_dir_all(&copied).unwrap();
+        std::fs::write(copied.join("Save%20Game%20Header"), header("Copied")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let before: Vec<_> = std::fs::read_dir(&story).unwrap().flatten().map(|e| e.file_name()).collect();
+        let listed = listed_in(&root);
+        let names: Vec<_> = listed.iter().map(|l| (l.name.as_str(), l.title.as_str(), l.copied_in)).collect();
+        assert!(names.contains(&("SARC0015", "Chapter Two", false)));
+        assert!(names.contains(&("SARC0002", "Copied", true)));
+        assert_eq!(names.len(), 2);
+        assert!(listed.windows(2).all(|w| w[0].written >= w[1].written));
+        // Nothing was converted or removed: the copied folder and the
+        // unfinished version are still there.
+        let after: Vec<_> = std::fs::read_dir(&story).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(before.len(), after.len());
+        assert!(copied.exists() && story.join("v1").exists());
     }
 
     #[test]

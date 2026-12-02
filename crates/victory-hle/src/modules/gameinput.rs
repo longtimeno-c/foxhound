@@ -671,11 +671,30 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         let c = controls();
-        let (pads, keys, mouse) = {
+        let (mut pads, mut keys, mut mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.mouse(&c))
         };
+        // `VICTORY_ESC_PANEL`: while foxhound's panel is open it has the input;
+        // the title sees its pads still there, with nothing held.
+        if super::esc_panel::on() {
+            let all = pads.iter().flatten().fold(fallback_with(&keys, &mouse, &c), |a, &b| merged(a, b));
+            let held = |bit: u32| all.buttons & bit != 0;
+            let pad = super::esc_panel::Pad {
+                menu: held(MENU),
+                view: held(VIEW),
+                a: held(A),
+                b: held(B),
+                up: held(UP) || all.left_y > 0.6,
+                down: held(DOWN) || all.left_y < -0.6,
+            };
+            if super::esc_panel::poll(pad, super::esc_panel::hotkey(keys.iter().map(|k| k.virtual_key))) {
+                pads = pads.map(|p| p.map(|_| PadState::default()));
+                keys.clear();
+                mouse = Mouse::default();
+            }
+        }
         let events =
             self.state().poll(&self.devices, self.one_pad, self.keyboard, pads, keys, &mouse, &c);
         self.deliver(events);
