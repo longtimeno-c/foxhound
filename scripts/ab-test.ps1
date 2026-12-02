@@ -174,6 +174,8 @@ $presets = [ordered]@{
     'queue-snapshot' = @{ VICTORY_QUEUE_SNAPSHOT = '1' }
     # docs/upstream-083.md (upstream d24e009, a53a646, 16f8d72, f56d6bf): the list translators' global locks and shared writes per draw left out (on by default upstream)
     'thin-locks'    = @{ VICTORY_THIN_SEEN_FIRST = '1'; VICTORY_THIN_LOOKUPS = '1'; VICTORY_THIN_VIEWS = '1'; VICTORY_THIN_QUIET_WRITES = '1' }
+    # docs/upstream-083.md (upstream 618da3c): DirectStorage's writes skip the guards' lock where nothing is guarded (on by default upstream)
+    'lock-trim'     = @{ VICTORY_LOCK_TRIM = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
