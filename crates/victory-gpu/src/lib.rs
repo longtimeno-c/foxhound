@@ -56,6 +56,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod lean;
 pub mod list;
 pub mod object;
 pub mod pipeline;

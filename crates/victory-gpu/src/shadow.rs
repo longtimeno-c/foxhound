@@ -3805,6 +3805,20 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// For the host memory line (`crate::lean`, any build): host copies alive
+/// and their bytes, the windows of memory outside buffers and their bytes.
+/// Takes the windows' table for reading.
+pub(crate) fn host_memory() -> [u64; 4] {
+    let (windows, window_bytes) = {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        // Each copy once: a window may stand under several keys.
+        let mut seen = std::collections::HashSet::new();
+        let bytes: u64 = loose.values().filter(|s| seen.insert(Arc::as_ptr(s) as usize)).map(|s| s.len).sum();
+        (seen.len() as u64, bytes)
+    };
+    [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed), windows, window_bytes]
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.

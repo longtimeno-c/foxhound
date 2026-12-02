@@ -89,6 +89,66 @@ The host-side sources (windows, allocators, uploads, about 20 GB together in fin
 there costs driver work on the frame path. `VICTORY_WINDOW_KB=1024` is the cheapest test among them (run 60: 3.3 GB
 of windows, 1.6 GB of it ever asked for).
 
+## Host-side cuts (round 2, after the first play session)
+
+The first play session (2026-12-02, `%LOCALAPPDATA%oxhound\sessions61202-first-play\`) ran at 9-10 GB private
+in the menus and 26-30 GB once play began (20 GB of it in memory), with the PC at 49 GB of its 56 GB commit limit
+and 0.5 GB of RAM free. Its one pressure line said `buffer_mirror_span_mib=2116`, `spare_scratch_mib=127`,
+`texture_staging_mib=83`. The release build said nothing else about host memory, so the code was read for what
+holds memory:
+
+- **Command allocators.** Every title list holds a host list (an allocator and a list; 632 at the title's start),
+  each submission swaps in another from an idle pool of up to 512 (`crate::list`'s `IDLE`, about 184 swaps a
+  frame in that session), and preludes (a second allocator and list) are pooled up to 256. One stack serves every
+  list, and the driver keeps an allocator's command memory at the most ever recorded into it, so over minutes
+  every pooled allocator grows to the size of the biggest pass. A pair costs 0.7-2.9 MB when made (runs 69 and
+  leak3), more once grown: some 1,400 to 1,900 allocators alive.
+- **Scratch chunks.** Spares are kept up to 1 GiB (`SPARE_KEPT`) for the run while RAM is not short; the
+  pressure check drops them all at once, then they are made again.
+- **Windows of title memory and staging buffers** are let go after five minutes unused while 12 GiB of RAM is
+  free (`keep_freed`), after 2-10 s when it is short. The window grid stays 4 MiB (`VICTORY_WINDOW_KB`).
+
+Each cut is its own switch, off by default, documented where it is read (`crates/victory-gpu/src/lean.rs`). What
+is let go goes through `retire`, so the bury thread releases it, not the submitting thread.
+
+| Switch | What it does | Expected saving | Cost |
+|---|---|---|---|
+| `VICTORY_LIST_IDLE_S=N` | idle host lists and kept preludes nobody took for N s are let go (from the bottoms of the LIFO stacks) | 0.3-1.5 GB: up to 768 allocator pairs sit in the pools, of which a calm scene uses a fraction | a scene busier than the last N s makes lists again (~30 us each, on the detaching thread) |
+| `VICTORY_SCRATCH_IDLE_S=N` | spare scratch chunks nobody took for N s are let go | 0.2-0.9 GB of the 1 GiB kept | chunks made again in a busier scene |
+| `VICTORY_ALLOCATOR_MATCH=1` (or N calls) | idle lists in two stacks by their allocator's peak (512 title calls); a title list that recorded big last time gets a big one, a small one a small one | unknown until the line is read; 1-4 GB if most pooled allocators grew to the biggest pass | none: a stack picked by a flag |
+| `VICTORY_RAM_KEEP_S=N` | the five-minute keep of let-go windows, staging buffers and pipeline library pages is capped at N s | 0.5-2 GB while RAM is plentiful (early in a session); little once RAM is short, as it already falls to 2-10 s | a window or staging buffer used again after N s is made again |
+| `VICTORY_WINDOW_KB=1024` (exists) | windows cut on a 1 MiB grid | up to 1.5 GB (run 60: 3.3 GB of windows over 1.6 GB ever asked for) | more windows; the same memory may lie in two |
+
+Together (`ram-lean` preset): about 2-6 GB of the 26-30 GB, not the 13 GB gap to the title's own 13.5 GB. Whatever
+the line shows as "private beyond what this line counts" is the title's heaps, the allocators' command memory and
+the driver's heaps; the commit books split the title's part.
+
+**The host memory line** (`VICTORY_RAM_LINE=1`, or `VICTORY_MEMORY_MAP=1`; any build) logs once a minute, on its
+own thread, from counters kept anyway:
+
+```
+host memory (VICTORY_RAM_LINE): process private P MB (W MB in memory); the PC's commit C MB of L MB, F MB of RAM free;
+command allocators: H host lists alive (I idle, B of them big; R never reset), Q preludes alive (K kept), grown for
+T title calls in all (T/H a list); the lists' scratch chunks: ... of them S spare; their other upload buffers: ...;
+host copies of title memory: ... of them N windows outside buffers M MB; staging buffers of textures ...;
+private beyond what this line counts ... X MB; let go since the start: ... (per switch)
+```
+
+Host lists and preludes alive are the allocator count; "grown for T title calls" is a proxy for their command
+memory (the driver doesn't say). Its cost: atomics, two system queries, and one read of the windows' table a
+minute. Shadow buffers carded to the card's memory count in "host copies" too, so X is a lower bound.
+
+### What the next game session must read
+
+1. Play the usual route with `ab-test.ps1 -Variants base,ram-lean` (A-B-B-A), then `ram-line` once alone.
+2. In the `ram-line` run, read the host memory line at 5 and 15 minutes: H, I, Q (allocators), T/H, S, M and X.
+   Many idle lists (I near 512) and a high T/H mean the allocator switches pay; X is what is left for the title's
+   heaps (compare with the commit books at `memory-map`).
+3. In the A/B table: process commit (mean, peak) should fall in `ram-lean`; frame time median and p99 must not
+   move by more than the noise (5 %). If p99 rises, try the cuts one at a time to find which.
+4. Each switch's "let go since the start" count should keep rising slowly; if it climbs by hundreds a minute,
+   the scene keeps needing what is let go: raise N.
+
 ## Testing with the game
 
 1. Run the usual save and route twice, once with `VICTORY_MEMORY_MAP=1` and once without. Watch for a difference

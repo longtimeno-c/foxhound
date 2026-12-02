@@ -280,10 +280,10 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it was put there (`coarse_ms`).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -297,8 +297,80 @@ unsafe impl Send for Idle {}
 /// frame in gameplay, each two command allocators and two lists, and for
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
+/// Each stack in the order given back, the oldest first; the second holds
+/// the lists whose allocators grew big ([`crate::lean::allocator_match`];
+/// without it every list is in the first).
 #[cfg(windows)]
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<IdleLists> = std::sync::Mutex::new(IdleLists {
+    small: Vec::new(),
+    big: Vec::new(),
+    bytes: 0,
+});
+
+/// [`IDLE`]: the stacks and the upload bytes their lists keep.
+#[cfg(windows)]
+struct IdleLists {
+    small: Vec<Idle>,
+    big: Vec<Idle>,
+    bytes: u64,
+}
+
+#[cfg(windows)]
+impl IdleLists {
+    fn len(&self) -> usize {
+        self.small.len() + self.big.len()
+    }
+
+    /// A list for a recording that is big or not: from its own stack, else
+    /// from the other. Lists recorded big go back to the big stack, so a
+    /// small recording takes a big allocator only when no small one waits,
+    /// and the big allocators are no more than the big recordings need at
+    /// once (`VICTORY_ALLOCATOR_MATCH`).
+    fn take(&mut self, big: bool) -> Option<crate::host::HostList> {
+        let (first, second) = if big { (&mut self.big, &mut self.small) } else { (&mut self.small, &mut self.big) };
+        let Idle(list, bytes, _) = first.pop().or_else(|| second.pop())?;
+        self.bytes -= bytes;
+        Some(list)
+    }
+}
+
+/// For the RAM line: host lists idle, of them in the big stack.
+#[cfg(windows)]
+pub(crate) fn idle_lists() -> [u64; 2] {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    [idle.len() as u64, idle.big.len() as u64]
+}
+
+/// Lets go of the idle host lists no list took for `VICTORY_LIST_IDLE_S`
+/// seconds ([`crate::lean::list_idle_ms`]), from the bottoms of the stacks:
+/// lists are taken from the tops, so those at the bottom are what the
+/// busiest moment of the last seconds did not need. Each holds a command
+/// allocator at the most ever recorded into it. Unset, up to 512 are kept
+/// for the run ([`IDLE_MOST`]). Called once a second by the sweep.
+#[cfg(windows)]
+pub(crate) fn trim_idle_lists() {
+    let Some(idle_ms) = crate::lean::list_idle_ms() else {
+        return;
+    };
+    let before = crate::host::coarse_ms().saturating_sub(idle_ms);
+    let old: Vec<Idle> = {
+        let mut guard = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = &mut *guard;
+        let mut old = Vec::new();
+        for stack in [&mut idle.small, &mut idle.big] {
+            let n = stack.partition_point(|i| i.2 < before);
+            old.extend(stack.drain(..n));
+        }
+        idle.bytes -= old.iter().map(|i| i.1).sum::<u64>();
+        old
+    };
+    if old.is_empty() {
+        return;
+    }
+    crate::lean::trimmed(crate::lean::Trim::Lists, old.len() as u64, 0);
+    // Reset and not running; released by the bury thread, off this one.
+    crate::host::retire(old);
+}
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -319,20 +391,21 @@ fn pools() -> bool {
 
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
+/// `big`: the recording it is for is likely big (the title's list it
+/// replaces had a big one, [`crate::lean::allocator_match`]).
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
-    let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
-            idle.1 -= bytes;
-        }
-        taken
-    };
+fn fresh_list(big: bool) -> Option<crate::host::HostList> {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).take(big);
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(list) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
+}
+
+/// Whether the recording now in `host` is big ([`crate::lean::allocator_match`]).
+#[cfg(windows)]
+fn recorded_big(host: Option<&crate::host::HostList>) -> bool {
+    crate::lean::allocator_match().is_some_and(|most| host.is_some_and(|h| h.recording_calls() >= most))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -351,7 +424,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).len() >= IDLE_MOST.0 {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -360,10 +433,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        // (Its allocator's size class from its peak, after the reset counted
+        // the recording that ended.)
+        let big = crate::lean::allocator_match().is_some_and(|most| host.peak_calls() >= most);
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
+        if idle.len() < IDLE_MOST.0 && idle.bytes + bytes <= IDLE_MOST.1 {
+            let at = crate::host::coarse_ms();
+            if big { &mut idle.big } else { &mut idle.small }.push(Idle(host, bytes, at));
+            idle.bytes += bytes;
         }
     }
 }
@@ -400,7 +477,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(recorded_big(Some(current))) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -477,15 +554,15 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = fresh_list(recorded_big(list.host.as_ref())) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -551,13 +628,15 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let list = this.cast_mut().cast::<List>();
+        // SAFETY: as below.
+        let big = recorded_big(unsafe { (*list).host.as_ref() });
+        let Some(fresh) = fresh_list(big) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
-        let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
@@ -2311,7 +2390,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list(recorded_big(Some(current))) else {
             return;
         };
         current.close();

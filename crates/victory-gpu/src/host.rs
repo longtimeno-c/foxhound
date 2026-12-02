@@ -400,7 +400,7 @@ fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
-        return KEPT_MS;
+        return crate::lean::ram_keep_ms().map_or(KEPT_MS, |most| most.min(KEPT_MS));
     }
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
@@ -461,6 +461,10 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    trim_idle_chunks();
+    crate::list::trim_idle_lists();
+    trim_idle_preludes();
+    crate::lean::start_line();
     let video_memory = host().and_then(|h| h.video_memory());
     if crate::asked_for!("VICTORY_BENCHMARK")
         && let Some([local_budget, local_use, shared_budget, shared_use]) = video_memory
@@ -1531,6 +1535,13 @@ pub(crate) struct HostList {
     left_open: [std::sync::atomic::AtomicU64; 2],
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Its title calls at its last reset, and the most title calls any one
+    /// recording since its allocator was made held ([`HostList::reset`]): what
+    /// the allocator grew to, roughly. The driver keeps an allocator's
+    /// command memory at the most ever recorded into it until the allocator
+    /// goes ([`crate::lean`]).
+    since: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU64,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -1728,14 +1739,46 @@ unsafe fn record_prelude(
 /// prelude is used only while its list's submission runs, so a list takes
 /// one then and gives it back at its reset; the lists in the air hold
 /// theirs. `VICTORY_PRELUDE_POOL=0`: each list keeps its own, as before.
-static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+/// Each with when it was given back ([`coarse_ms`]), the oldest first.
+static PRELUDES: Mutex<Vec<(Prelude, u64)>> = Mutex::new(Vec::new());
+
+/// Lets go of the kept preludes no list took for `VICTORY_LIST_IDLE_S`
+/// seconds ([`crate::lean::list_idle_ms`]): each an allocator grown to the
+/// most any prelude recorded into it, and a list. Unset, up to
+/// [`PRELUDES_KEPT`] are kept for the run.
+fn trim_idle_preludes() {
+    let Some(idle) = crate::lean::list_idle_ms() else {
+        return;
+    };
+    let before = coarse_ms().saturating_sub(idle);
+    let old: Vec<(Prelude, u64)> = {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        let n = kept.partition_point(|(_, at)| *at < before);
+        kept.drain(..n).collect()
+    };
+    if old.is_empty() {
+        return;
+    }
+    let count = old.len() as u64;
+    PRELUDES_ALIVE.fetch_sub(count, Ordering::Relaxed);
+    crate::lean::trimmed(crate::lean::Trim::Preludes, count, 0);
+    // Not running (given back after their lists' submissions ran); released
+    // by the bury thread.
+    retire(old);
+}
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        crate::lean::allocator_gone(*self.peak.get_mut());
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Preludes kept in [`PRELUDES`], for the host memory line.
+pub(crate) fn preludes_kept() -> u64 {
+    PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
 /// The most preludes [`PRELUDES`] keeps.
@@ -2522,7 +2565,9 @@ fn scratch_pool() -> bool {
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    /// The things, their bytes, and when each was given ([`coarse_ms`]): in
+    /// the order given, so the oldest come first.
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -2533,7 +2578,7 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
@@ -2541,12 +2586,26 @@ impl<T> Spare<T> {
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+        self.give_at(thing, size, most, coarse_ms())
+    }
+
+    /// [`Spare::give`], given at `at` milliseconds.
+    fn give_at(&mut self, thing: T, size: u64, most: u64, at: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, at));
         None
+    }
+
+    /// Takes out the things given before `before` milliseconds, with their
+    /// bytes: those nobody asked for since (the last given are taken first).
+    fn take_older(&mut self, before: u64) -> Vec<(T, u64)> {
+        let n = self.kept.partition_point(|(_, _, at)| *at < before);
+        let old: Vec<(T, u64)> = self.kept.drain(..n).map(|(t, s, _)| (t, s)).collect();
+        self.bytes -= old.iter().map(|(_, s)| *s).sum::<u64>();
+        old
     }
 }
 
@@ -2637,7 +2696,7 @@ fn trim_spare_chunks() {
             return;
         }
         spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        std::mem::take(&mut spare.kept).into_iter().map(|(c, s, _)| (c, s)).collect()
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -2646,6 +2705,32 @@ fn trim_spare_chunks() {
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
+}
+
+/// Lets go of the spare scratch chunks no list took for
+/// `VICTORY_SCRATCH_IDLE_S` seconds ([`crate::lean::scratch_idle_ms`]).
+/// Unset, they are kept up to 1 GiB ([`SPARE_KEPT`]) for the run. Retired,
+/// not dropped here: called by the submitting thread, and the driver's
+/// release of a buffer is the bury thread's to pay.
+fn trim_idle_chunks() {
+    let Some(idle) = crate::lean::scratch_idle_ms() else {
+        return;
+    };
+    let old: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.take_older(coarse_ms().saturating_sub(idle))
+    };
+    if old.is_empty() {
+        return;
+    }
+    let count = old.len() as u64;
+    let bytes: u64 = old.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    crate::lean::trimmed(crate::lean::Trim::Chunks, count, bytes);
+    retire_resources(old.into_iter().map(|(c, _)| c.buffer).collect());
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -5326,6 +5411,8 @@ impl Host {
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 _alive: Counted::new(),
+                since: std::sync::atomic::AtomicU64::new(0),
+                peak: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -8171,7 +8258,7 @@ impl HostList {
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
         if kept.len() < PRELUDES_KEPT {
-            kept.push(prelude);
+            kept.push((prelude, coarse_ms()));
         } else {
             drop(kept);
             drop(prelude);
@@ -8184,6 +8271,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
+        self.note_peak();
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -8231,6 +8319,28 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// The title calls recorded since the list's last reset.
+    pub(crate) fn recording_calls(&self) -> u64 {
+        self.title_calls().saturating_sub(self.since.load(Ordering::Relaxed))
+    }
+
+    /// The most title calls one recording into the list's allocator held
+    /// ([`HostList::peak`]).
+    pub(crate) fn peak_calls(&self) -> u64 {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    /// At a reset: the recording that ends counts towards the allocator's
+    /// peak, and the next one starts.
+    fn note_peak(&self) {
+        let calls = self.title_calls();
+        let recorded = calls.saturating_sub(self.since.swap(calls, Ordering::Relaxed));
+        let before = self.peak.fetch_max(recorded, Ordering::Relaxed);
+        if recorded > before {
+            crate::lean::allocator_grew(recorded - before);
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -8684,7 +8794,7 @@ impl HostList {
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
-            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop().map(|(p, _)| p) } else { None };
             *held = kept.or_else(|| host().and_then(|h| h.make_prelude()));
         }
         let Some((allocator, list)) = held.as_ref() else {
@@ -12855,6 +12965,23 @@ mod spare {
         assert_eq!(spare.take(1), Some(2));
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
+    }
+
+    /// What was given before a moment comes out, the rest stays, and the
+    /// bytes follow (`VICTORY_SCRATCH_IDLE_S`).
+    #[test]
+    fn things_given_long_ago_come_out() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert_eq!(spare.give_at(1, 4, 100, 10), None);
+        assert_eq!(spare.give_at(2, 4, 100, 20), None);
+        assert_eq!(spare.give_at(3, 1, 100, 30), None);
+        // Taking one from the middle keeps the order.
+        assert_eq!(spare.take(4), Some(2));
+        assert_eq!(spare.take_older(25), vec![(1, 4)]);
+        assert_eq!(spare.bytes, 1);
+        assert!(spare.take_older(25).is_empty());
+        assert_eq!(spare.take_older(31), vec![(3, 1)]);
+        assert_eq!(spare.bytes, 0);
     }
 }
 
