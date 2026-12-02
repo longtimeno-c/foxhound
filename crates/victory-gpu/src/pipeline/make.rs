@@ -484,6 +484,68 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+    note_wait(frame, waited, p.made.get().is_some());
+}
+
+/// The title's threads' waits for pipelines ([`wait`]) since the last line:
+/// waits, microseconds waited, waits that ended without the pipeline (its
+/// draws dropped), the frame and microseconds waited in it, the most waited
+/// in one frame, and frames with a wait.
+static WAITS: Mutex<WaitBook> = Mutex::new(WaitBook::new());
+
+struct WaitBook {
+    since: Option<Instant>,
+    waits: u64,
+    us: u64,
+    ran_out: u64,
+    frame: u64,
+    frame_us: u64,
+    most_us: u64,
+    frames: u64,
+}
+
+impl WaitBook {
+    const fn new() -> Self {
+        Self { since: None, waits: 0, us: 0, ran_out: 0, frame: u64::MAX, frame_us: 0, most_us: 0, frames: 0 }
+    }
+}
+
+/// Counts one wait of [`wait`], and every 5 s with a wait logs the line
+/// "pipelines waited for by the title's threads", every build. Why: a play
+/// session in a city (log 2026-12-02 02:01) made 665 pipelines in play, and
+/// 72 % of its seconds with a frame of 150 ms or more had one made in that
+/// second or the one before, against 26 % of the others; the time waited was
+/// counted only in the diagnostics build (docs/city-drops.md).
+fn note_wait(frame: u64, waited: Duration, made: bool) {
+    let us = waited.as_micros() as u64;
+    let mut book = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let since = *book.since.get_or_insert(now);
+    book.waits += 1;
+    book.us += us;
+    book.ran_out += u64::from(!made);
+    if book.frame != frame {
+        book.frame = frame;
+        book.frame_us = 0;
+        book.frames += 1;
+    }
+    book.frame_us += us;
+    book.most_us = book.most_us.max(book.frame_us);
+    let secs = now.duration_since(since).as_secs_f64();
+    if secs >= 5.0 {
+        tracing::info!(
+            "pipelines waited for by the title's threads in the last {secs:.0} s: {} waits in {} frames, {:.0} ms in all, \
+             the most in one frame {:.0} ms (VICTORY_PIPELINE_WAIT_MS: {} ms a frame); {} ended without the pipeline, \
+             its draws dropped",
+            book.waits,
+            book.frames,
+            book.us as f64 / 1000.0,
+            book.most_us as f64 / 1000.0,
+            wait_budget().as_millis(),
+            book.ran_out,
+        );
+        *book = WaitBook::new();
+    }
 }
 
 const NOT_QUEUED: u8 = 0;

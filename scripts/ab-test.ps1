@@ -135,6 +135,10 @@ $presets = [ordered]@{
     'ds-order'      = @{ VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_WAKE = 'one' }
     # docs/revictory-ports.md (io): BCPack unpacked 16 lanes at a time with AVX2 (ReVIctory 89a8e2b)
     'bcpack-simd'   = @{ VICTORY_BCPACK_SIMD = '1' }
+    # docs/city-drops.md: the title's threads wait at most 100 ms a frame for pipelines made in play, not 500
+    'pipe-wait-100' = @{ VICTORY_PIPELINE_WAIT_MS = '100' }
+    # docs/city-drops.md: the submitting thread's parts that grow with a city's draws (write-watch asks, refreshes, card steps)
+    'city-cpu'      = @{ VICTORY_ASK_NEAR = '1'; VICTORY_FOUND_WIDE = '1'; VICTORY_WIDE_LATCH = '1'; VICTORY_COPY_OUTSIDE_LOCK = '1'; VICTORY_PLAN_AHEAD = '1'; VICTORY_CARD_REC = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
