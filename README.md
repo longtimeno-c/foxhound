@@ -11,7 +11,40 @@ stalls at scene cuts.
 > [Releases](https://github.com/readmet3xt-lab/foxhound/releases); bundles elsewhere that include game files are
 > not ours. See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
 
-## Quick start: the ready-made program
+## Quick start
+
+### Install from source (one script)
+
+Ready-made release downloads may not exist for this fork, so the surest way is to build it. One script takes a fresh
+Windows PC to a working `Foxhound.exe`. In a PowerShell window:
+
+```powershell
+git clone https://github.com/readmet3xt-lab/foxhound
+cd foxhound
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+```
+
+(No Git yet? `winget install Git.Git` first, or download the repository's .zip from GitHub and run the last line
+in its folder.) The script looks before each step and skips what is already done, so it is safe to run again:
+
+1. installs Git, rustup with the Rust version this repository names, and Visual Studio 2022 Build Tools with the
+   C++ workload (winget; accept the UAC prompt). An install whose UAC prompt was declined or timed out leaves files
+   that Visual Studio never registered; the script finds that and offers a fresh install into a new folder with
+   Microsoft's signed bootstrapper;
+2. builds the release folder `target\foxhound-windows-x64` (`scripts\build-launcher.ps1 -Package`, 10-15 minutes
+   the first time);
+3. asks for your copy's folder (or `-GameDir <folder>`) and tells you whether it is the build foxhound patches;
+4. optionally downloads NVIDIA's Streamline SDK for DLSS and Frame Generation, only after you accept NVIDIA's
+   licence, checks the zip's SHA-256 and that every DLL is signed by NVIDIA, sets `VICTORY_STREAMLINE_DIR` for
+   your user and runs DLSS once on the card;
+5. checks the PC and prints the exact fix for anything amiss, changing nothing: AVX2, RAM + page file of at least
+   52 GB, hardware-accelerated GPU scheduling, the NVIDIA driver, free space on the game, cache and system drives;
+6. offers a desktop shortcut and to start the game, then lists what was done and what still needs you.
+
+`-Check` (or `-WhatIf`) only reports. `-Yes` answers every question with yes, except NVIDIA's licence
+(`-AcceptNvidiaLicense`) and starting the game (`-Play`). `Get-Help .\scripts\setup.ps1 -Full` lists the rest.
+
+### The ready-made program
 
 No tools, no build, no AI assistant. You need your own copy of the title and about 10 minutes.
 
@@ -73,7 +106,8 @@ The list cannot be shipped: it is made from your copy of the title.
 
 ### Build it yourself instead
 
-You need about 30 minutes and 10 GB of free disk space.
+You need about 30 minutes and 10 GB of free disk space. `scripts\setup.ps1` (above) does these steps for you;
+here they are by hand.
 
 1. **Install the tools** (once). In a PowerShell window:
 
