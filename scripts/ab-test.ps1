@@ -125,6 +125,10 @@ $presets = [ordered]@{
     'vram-fit'      = @{ VICTORY_FRESH_FIRST = '1'; VICTORY_RECHECK_SHOWN = '1'; VICTORY_DLSS_MODE = 'performance' }
     # docs/dropped-draws.md: conversions and SCC as the console's ISA has them (ReVIctory a892756, 9c99926; translates every shader again once)
     'isa-exact'     = @{ VICTORY_ISA_EXACT = '1' }
+    # docs/revictory-ports.md (submit): the title's cache-flush list in the call of the lists around it (ReVIctory 59143e2)
+    'submit-merge'  = @{ VICTORY_TITLE_SUBMIT_MERGE = '1' }
+    # docs/revictory-ports.md (submit): the lists folded on the helpers while the submitting thread waits (ReVIctory 193c2f3)
+    'plan-ahead'    = @{ VICTORY_PLAN_AHEAD = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

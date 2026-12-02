@@ -120,3 +120,72 @@ likely source of the "global texture elements" that look off. That is not confir
 Compare reflections by eye with and without the preset, in the same place: water, glass, car paint, and
 interiors lit by probes. The frame time shouldn't move. Expect a longer first launch, because the programs are
 translated again.
+
+## The submitting thread (submit)
+
+Two changes aimed at the one thread that prepares and submits each frame, the bottleneck on a CPU-bound PC. In
+the session of 2026-12-02 (RTX 4070, Ryzen 7 5700X3D) it took a median 34 ms and a p90 of 41 ms a frame against
+the title's 33.3 ms.
+
+| Switch | Preset | After | What it does |
+|---|---|---|---|
+| `VICTORY_TITLE_SUBMIT_MERGE=1` | `submit-merge` | `59143e2`, `caaa135` (zeex64) | A runtime patch of the title: its submission thread puts its queue's cache-flush list in the same `ExecuteCommandListsX` call as the lists around it, one call where it made three |
+| `VICTORY_PLAN_AHEAD=1` | `plan-ahead` | `193c2f3` (zeex64) | A submission's lists are folded per copy on the helper threads while the submitting thread plans the card's steps, waits for flights and sweeps; the two walks over all the steps after that come from the folds |
+
+### What ReVIctory measured
+
+- **SUBMIT_MERGE:** on the same build of the title (1.0.2.1), a same-place A/B: the median went from 27.8 to
+  29.0 fps, the submitting thread from 32-33 to 29-30 ms a frame, and the title made 8-12 fewer submissions a
+  frame. ReVIctory turned it on in its `-Fast` launcher after that (`caaa135`).
+- **PLAN_AHEAD:** from a profile on a 9950X3D, about 2.7 ms a frame of walks moved off the submitting thread
+  (0.4-0.5 ms finding what to ask, 0.7 ms the copies under flights' writes, 1.6 ms planning the refreshes in
+  front). The "about 5 ms" often quoted with it includes `VICTORY_LONGEST_FIRST` (2.4 ms less waiting at the
+  ends of flushes), which isn't ported here (see below).
+
+### How it was adapted
+
+- **SUBMIT_MERGE** (`crates/victory-loader/src/submit_merge.rs`, applied in `run.rs` beside the other title
+  patches):
+  - The stub, the jump and the layout are ReVIctory's. ReVIctory keeps the title's 184 bytes around the site and
+    the flush function's first 25 bytes as literals; here they are kept as their length and the first 16 hex
+    digits of their BLAKE3 hash, so no bytes of the title are in the repository.
+  - Once the hashes match, the layout is checked against the live bytes: the 7 bytes replaced must be
+    `jnz flush ; test dil, dil ; jz add` with the branches the layout names, the window must end with a call of
+    the flush function, and that function must read the flush lists where the layout says. A differing build
+    is left alone and said so on the console and in the log.
+  - The unit test runs the stub in a harness that sets the title loop's registers and stack, over a fake image
+    of our own bytes (hashed in the test).
+  - **Risk:** the flush list's sync now runs inside a joined part. A lost wait would show as flicker in
+    compute-driven effects.
+- **PLAN_AHEAD** (`crates/victory-gpu/src/host/plan.rs`; `wide_spawn` in `shadow.rs`):
+  - foxhound already walks the steps once for both the asking and the look under flights' writes
+    (`Batch::copy_spans`), and walks them again for the refreshes in front (`Batch::refresh_front`,
+    `front_spans`). ReVIctory's per-list fold (`list_front`, `join_fronts`) isn't in foxhound, so the fold here
+    is written for foxhound's two answers: each list's per-copy spans (joined into `Batch::spans`) and each list's
+    per-copy span before its first write by shaders and whether it writes (joined into what `front_spans` finds,
+    part by part). A unit test checks the join against `front_spans` for several parts.
+  - The folds start right after the submission lock, longest list first, and are taken where the walks were.
+    A fold is checked against its list's steps (their number and where they lie) and made again if they
+    changed; a job never waits for a list's lock; the card's own list, which joins the submission later, is
+    folded where taken. Submissions under 4,096 steps, or of one list, are walked as before.
+  - Only with the refreshes in front (`VICTORY_JOIN_PARTS` above 1, as play-foxhound.ps1 sets, or
+    `VICTORY_REFRESH_FRONT=1`).
+  - Not moved: with `VICTORY_ASK_FIRST=1` (play-foxhound.ps1 sets it) the first `copy_spans` walk still runs
+    on the submitting thread at the start, because the early asking needs its ranges at once. The second one,
+    after the card's steps, and the refresh walk are what move.
+  - Not ported: `VICTORY_LONGEST_FIRST` and `VICTORY_SNAP_PIECES`. foxhound hands a flush's refreshes to the
+    helpers in chunks of 32 (`wide_chunks`), so sorting them longest first would put the longest in one chunk
+    on one thread; that needs its own design. With the diagnostics build the `GAPS` counters are counted on
+    the walked path only.
+  - **Risk:** the helpers take the fold jobs before other queued work, so a pass the submitting thread starts
+    meanwhile may wait for them. The log's "folded per copy beside" line says how many folds were taken from
+    the helpers, how many were made where taken, and how long the submitting thread waited for them.
+
+### How to test
+
+`.\scripts\ab-test.ps1 -Exe <game> -Variants base,submit-merge,plan-ahead`, in A-B-B-A order. Read the
+submitting thread's time ("preparing per frame, the submitting thread") and the frame times. With
+`submit-merge`, the console says whether the title was patched; also expect fewer of the title's submissions
+a frame, and look at compute-driven effects (particles, water, skin) for flicker. With `plan-ahead`, expect 1-3
+ms less on the submitting thread in heavy scenes; most of it is the refresh walk, which was 1.6 ms in
+ReVIctory's profile.
