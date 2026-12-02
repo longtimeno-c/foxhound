@@ -13,10 +13,16 @@
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]). The
 //! models are Microsoft's, from its MIT-licensed rANS reference decoder
 //! (silicon-rans; see `THIRD_PARTY_NOTICES.md`).
+//!
+//! [`decode_simd`] is a second decoder of the same streams, the lanes stepped
+//! 16 at a time with AVX2 (`bcpack/fast.rs`, after ReVIctory 89a8e2b by
+//! zeex64); this one stays the default, and the tests hold that one to it.
 
 use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+mod fast;
 
 /// Block references decoded since the last [`take_references`]: none, to one
 /// of the last 256 blocks, into the format's dictionary. Measures how much
@@ -127,6 +133,9 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    /// The same tables as [`decode_simd`] reads them; `None` if they do not
+    /// parse there (that decoder then falls back to this one).
+    fast: Option<Box<fast::Tables>>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -275,6 +284,7 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            fast: fast::Tables::parse(bytes).ok().map(Box::new),
         })
     }
 }
@@ -284,6 +294,26 @@ impl Tables {
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let result = decode_counted(bc, src, dst, tables);
+    let counted = COUNTED.with(|c| c.replace([0; 3]));
+    for (total, n) in REFERENCES.iter().zip(counted) {
+        if n != 0 {
+            total.fetch_add(n, Relaxed);
+        }
+    }
+    result
+}
+
+/// [`decode`] by the decoder that steps the lanes 16 at a time with AVX2
+/// where the processor has it, and 64 blocks at a time in any case
+/// (`bcpack/fast.rs`, after ReVIctory 89a8e2b by zeex64): the same bytes and
+/// errors, 2.5 to 3.8 times as fast on the title's streams in ReVIctory's
+/// measurements. One difference: after an error `dst` may hold other partial
+/// blocks than [`decode`] leaves.
+pub fn decode_simd(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    let Some(fast) = &tables.fast else {
+        return decode(bc, src, dst, tables);
+    };
+    let result = fast::decode(bc, src, dst, fast);
     let counted = COUNTED.with(|c| c.replace([0; 3]));
     for (total, n) in REFERENCES.iter().zip(counted) {
         if n != 0 {
