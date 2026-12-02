@@ -102,9 +102,11 @@ and measuring starts at its first frame line plus `--warmup`.
 | `split-wide` | `VICTORY_PREP_SPLIT=1` + `VICTORY_PRELUDES_WIDE=1` | the two together: preludes in parallel on the sending thread |
 | `ui-1440p` | `VICTORY_LEGACY_UI_1440P=1` | upstream PR #358, the HUD and menus at their size at 1440p. A picture fix: compare by eye, not by frame time |
 | `faces` | `VICTORY_FACE_KERNELS=1` | upstream PR #378, faces with their textures and full hair in close-ups. A picture fix: compare by eye. The first run translates the 25 face kernels again |
+| `sweep-ahead` | `VICTORY_SWEEP_AHEAD=1` | upstream PR #322, the once-a-second sweep goes on with flights in the air: no settle every 1.5 s on the relay's path. Compare p99 and frames over 50 ms; base's "a slow sweep" lines show what each settle cost |
+| `skip-warm-bad` | `VICTORY_SKIP_WARM_BAD=1` | upstream PR #412, pipelines that hung or crashed a `warm` worker are left out in play instead of compiled. Only acts if `warm-bad.txt` in the cache folder names some (the run logs how many); a crash check, not a speed one. Look for what goes missing on screen |
 | `fresh-first` / `recheck-shown` | `VICTORY_FRESH_FIRST=1` / `VICTORY_RECHECK_SHOWN=1` | docs/vram-textures.md: textures never uploaded go before looks again; textures the title shows elsewhere are looked at for good. Read the draw.rs line every 5 s |
-| `vram-fit` | both, plus `VICTORY_DLSS_MODE=performance` | docs/vram-textures.md. A smaller scene: compare VRAM and the picture, frame times only with a base run at `-Dlss performance` |
 | `skip-intro` | `VICTORY_SKIP_INTRO=1` | docs/splash.md: the 4K startup intro movie skipped. Boot time, not frame time: compare when the first world frame comes, from the log. `VICTORY_SKIP_INTRO=log` (with `-Custom`) only logs each movie |
+| `vram-fit` | both, plus `VICTORY_DLSS_MODE=performance` | docs/vram-textures.md. A smaller scene: compare VRAM and the picture, frame times only with a base run at `-Dlss performance` |
 | `isa-exact` | `VICTORY_ISA_EXACT=1` | docs/dropped-draws.md, after ReVIctory a892756 and 9c99926: float-to-integer conversions saturate in the translation, `s_min`/`s_max`/`s_lshlN_add` set SCC as the ISA does. A picture check (things culled that should show), not a speed one. It is part of the shader cache key: run `victory shaders` and `warm` with it set first, or the first run compiles in play |
 
 Every run also gets `VICTORY_BENCHMARK=1`, so every frame's time is logged. To add a preset, add one line to

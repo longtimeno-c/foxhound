@@ -464,6 +464,26 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// The gap with [`ask_near`].
+const NEAR_GAP: usize = (512 << 10) / PAGE;
+
+/// `VICTORY_ASK_NEAR=1` (off by default; after ReVIctory 9548f07, zeex64):
+/// every asking of a submission ([`ask_ahead`] as well as [`ask_once`]) joins
+/// ranges only when 512 KiB or less lie between them, not 8 MiB. Measured
+/// apart from the game on a 9950X3D, a call costs about 0.3 us and every MiB
+/// it walks 0.5 to 1.1 us, so walking 8 MiB nobody refreshes costs more than
+/// the call it saves. What lies between stays marked written in the kernel
+/// until whoever refreshes it asks. ReVIctory believed 0.1 to 0.4 ms of 3.5 a
+/// frame; not measured here. `VICTORY_SMALL_SUBMIT_GAP=1` (#395) does the same
+/// for [`ask_once`] alone.
+fn ask_near() -> bool {
+    crate::asked_for!("VICTORY_ASK_NEAR")
+}
+
+/// The gap [`ask_ahead`] joins ranges across.
+fn ahead_gap() -> usize {
+    if ask_near() { NEAR_GAP } else { AHEAD_GAP }
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -474,7 +494,7 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    ask_ahead_with_gap(ranges, AHEAD_GAP);
+    ask_ahead_with_gap(ranges, ahead_gap());
 }
 
 fn ask_ahead_with_gap(ranges: &[(usize, usize)], max_gap: usize) {
@@ -714,12 +734,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let gap = GAP.get_or_init(|| {
         if std::env::var_os("VICTORY_SMALL_SUBMIT_GAP").is_some_and(|v| v == "1") {
-            (512 << 10) / PAGE
+            NEAR_GAP
         } else {
             AHEAD_GAP
         }
     });
-    ask_ahead_with_gap(ranges, *gap);
+    ask_ahead_with_gap(ranges, if ask_near() { NEAR_GAP } else { *gap });
     ask_rest(ranges);
 }
 

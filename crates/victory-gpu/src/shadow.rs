@@ -2177,11 +2177,20 @@ fn wide(jobs: Vec<Job>) {
     // takes what nobody took.
     let wake = (jobs.len() - 1).min(wide_threads());
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let ends = wide_latch().then(|| Arc::new(Latch::new(jobs.len())));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
+            if let Some(ends) = &ends {
+                let ends = ends.clone();
+                queue.push_back(Box::new(move || {
+                    job();
+                    ends.done();
+                }));
+                continue;
+            }
+            let left = left.clone();
             queue.push_back(Box::new(move || {
                 job();
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -2207,10 +2216,62 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    if let Some(ends) = ends {
+        ends.wait();
+        return;
+    }
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// `VICTORY_WIDE_LATCH=1` (off by default; after ReVIctory 3e5cb1d, zeex64):
+/// the jobs of one [`wide`] count themselves done on an atomic ([`Latch`]),
+/// not under a lock each, and only the last takes the lock, to wake the
+/// thread that waits. Every job of a pass took the same lock as it ended, the
+/// waiting thread's look at the count too (`spin` with `VICTORY_WIDE_SPIN`).
+/// ReVIctory gave no figure of its own for it; not measured here.
+fn wide_latch() -> bool {
+    crate::asked_for!("VICTORY_WIDE_LATCH")
+}
+
+/// What [`wide`] waits on with [`wide_latch`]: the jobs not yet done.
+struct Latch {
+    left: AtomicUsize,
+    lock: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+impl Latch {
+    fn new(jobs: usize) -> Latch {
+        Latch {
+            left: AtomicUsize::new(jobs),
+            lock: Mutex::new(()),
+            done: std::sync::Condvar::new(),
+        }
+    }
+
+    /// A job is done: the last wakes the waiting thread. (Under the lock, so
+    /// that a thread between its look at the count and its sleep is woken.)
+    fn done(&self) {
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _lock = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.done.notify_all();
+        }
+    }
+
+    /// Returns when every job is done (and what they wrote is seen).
+    fn wait(&self) {
+        spin(|| self.left.load(Ordering::Acquire) == 0);
+        if self.left.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut lock = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.left.load(Ordering::Acquire) > 0 {
+            lock = self.done.wait(lock).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -2477,9 +2538,36 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, Latch, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `VICTORY_WIDE_LATCH`'s latch: the wait returns once every job is done,
+    /// and sees what each wrote, however they end (before or after it
+    /// sleeps).
+    #[test]
+    fn latch_waits_for_every_job() {
+        for round in 0..200 {
+            let jobs = 1 + round % 7;
+            let latch = Arc::new(Latch::new(jobs));
+            let wrote = Arc::new(AtomicUsize::new(0));
+            let threads: Vec<_> = (0..jobs)
+                .map(|k| {
+                    let (latch, wrote) = (latch.clone(), wrote.clone());
+                    std::thread::spawn(move || {
+                        if k % 2 == 1 {
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                        }
+                        wrote.fetch_add(1, Ordering::Relaxed);
+                        latch.done();
+                    })
+                })
+                .collect();
+            latch.wait();
+            assert_eq!(wrote.load(Ordering::Relaxed), jobs);
+            threads.into_iter().for_each(|t| t.join().unwrap());
+        }
+    }
 
     /// Waits awake `us` microseconds.
     fn busy(us: u64) {
@@ -6015,6 +6103,23 @@ static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
+/// Answers a thread remembers with [`found_wide`].
+const FOUND_MOST_WIDE: usize = 4096;
+
+/// `VICTORY_FOUND_WIDE=1` (off by default; after ReVIctory 3e5cb1d, zeex64):
+/// a thread remembers 4096 answers of [`lookup`] ([`FOUND`]), not 1024, so
+/// fewer asks that hash alike push each other out and go through the map's
+/// lock again. 128 KiB a thread in place of 32. ReVIctory gave no figure of
+/// its own for it (it is part of the 7.48-to-0 ms lock waits there); not
+/// measured here.
+fn found_wide() -> bool {
+    crate::asked_for!("VICTORY_FOUND_WIDE")
+}
+
+/// How many answers a thread remembers ([`found_wide`]): a power of two.
+fn found_most() -> usize {
+    if found_wide() { FOUND_MOST_WIDE } else { FOUND_MOST }
+}
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
@@ -6035,7 +6140,8 @@ fn quick_find() -> bool {
 
 fn found_at(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    let most = found_most();
+    (h >> (64 - most.trailing_zeros())) as usize & (most - 1)
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
@@ -6056,8 +6162,11 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
 fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
-        if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+        // (Also when `VICTORY_AB` turns [`found_wide`] over while the title
+        // runs: what was remembered is let go.)
+        if f.len() != found_most() {
+            f.clear();
+            f.resize_with(found_most(), || (0, 0, 0, std::sync::Weak::new()));
         }
         f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
     });
@@ -6175,13 +6284,134 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// The copy of title buffer `start` (`len` bytes) that [`lookup`] makes on
+/// first use: not yet in [`BUFFERS`]. A card side is not yet in [`CARDED`]
+/// either ([`carded`]).
+fn made_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    // Rounded up so that views ending in the buffer's last 256 bytes fit.
+    // Shaders write some buffers (unordered access), so not upload memory.
+    let size = len.next_multiple_of(1 << 16);
+    // In place, if asked for and the memory can be opened
+    // (`crate::inplace::place_for`): the buffer is the title's own
+    // memory. Not the big ones `cards` puts in the card's memory: those
+    // are read too often to stay in the PC's.
+    let big = cards() && (size >= card_limits().0 || card_all());
+    // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
+    // title's 32-bit graphics heap in place, big or not.
+    if let Some(placed) = crate::port::place_for(start, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+    }
+    if !big && let Some(placed) = crate::inplace::place_for(start, len, false) {
+        return Some(Arc::new(Shadow::placed(placed, start, len, false)));
+    }
+    // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
+    // memory that the CPU maps, no CPU's side, nothing sent, and what
+    // shaders write stays there ([`wc_bar`]).
+    if wc_bar()
+        && len >= wc_bar_min()
+        && is_write_combined(start, len)
+        && let Some((buffer, data)) = wc_mapped_for(size)
+    {
+        crate::host::name(&buffer, || {
+            format!("title buffer {:#x}+{len:#x} mapped on the card", start)
+        });
+        tracing::info!(
+            start = format_args!("{:#x}", start),
+            len,
+            "a write-combined buffer's host copy is in card memory the CPU maps"
+        );
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.mapped = true;
+        *shadow.wc.get_mut() = 2;
+        return Some(Arc::new(shadow));
+    }
+    let (buffer, data) = host()?.shared_buffer(size)?;
+    crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
+    // A big one, with `cards`: shaders get a buffer in the card's own
+    // memory, and the one just made is the CPU's side.
+    let (buffer, card) = match card_for(size) {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
+            // (Small ones, `VICTORY_CARD_BUFFERS_MIN_KB`, are thousands,
+            // most made in the frame a scene starts: counted on the line
+            // "small title buffers on the card", named in the debug log.)
+            if crate::card_small::is_small(size) {
+                tracing::debug!(
+                    start = format_args!("{:#x}", start),
+                    len,
+                    "a small buffer's host copy is in the card's memory"
+                );
+            } else {
+                tracing::info!(
+                    start = format_args!("{:#x}", start),
+                    len,
+                    "a buffer's host copy is in the card's memory"
+                );
+            }
+            let card = Card {
+                staging: buffer,
+                before: std::sync::OnceLock::new(),
+                before_lock: Mutex::new(()),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+                size,
+            };
+            (on_card, Some(card))
+        }
+        None => (buffer, None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(
+            start = format_args!("{:#x}", start),
+            len,
+            "large buffer copied to the host"
+        );
+    } else {
+        tracing::debug!(
+            start = format_args!("{:#x}", start),
+            len,
+            "buffer copied to the host"
+        );
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = card;
+    Some(Arc::new(shadow))
+}
+
+/// `VICTORY_COPY_OUTSIDE_LOCK=1` (off by default; after ReVIctory 3e5cb1d,
+/// zeex64): [`lookup`] makes a title buffer's first copy (a D3D12 buffer, and
+/// maybe a card side or title memory opened in place) with [`BUFFERS`] not
+/// held, and takes the map to change it only to put the copy in. Made under
+/// the map's lock, a copy (0.5 to 2.2 ms on ReVIctory's 9950X3D with an RX
+/// 9070 XT) held up every thread that looks a buffer up, the submitting
+/// thread and the list translators among them: 7.48 ms of waits a frame
+/// summed over the threads there, and none after. Two threads that ask for
+/// the same new buffer at once may both make a copy; the one that puts its
+/// copy in first wins, and the other's is let go unused
+/// ([`COPY_RACES`]). If the buffer's entry went or changed its end in
+/// between, the copy is let go and made under the lock as before. Not
+/// measured here.
+fn copy_outside_lock() -> bool {
+    crate::asked_for!("VICTORY_COPY_OUTSIDE_LOCK")
+}
+
+/// With [`copy_outside_lock`]: copies made for nothing, another thread's
+/// put in first (or the entry changed meanwhile).
+static COPY_RACES: AtomicU64 = AtomicU64::new(0);
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
-    {
+    let outside = {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
@@ -6192,11 +6422,35 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 }
                 return Some(shadow.clone());
             }
-            Some(_) => {}
+            Some((key, entry)) => copy_outside_lock().then_some((*key, entry.end)),
             None => {
                 drop(map);
                 return loose(address, end, len <= 1, any);
             }
+        }
+    };
+    if let Some((key, entry_end)) = outside {
+        let made = made_copy(key.0, entry_end - key.0)?;
+        // Before it is in the map, where others find it (a copy let go
+        // unused counts itself out again when dropped).
+        carded(&made);
+        let mut map = buffers();
+        let kept = match map.get_mut(&key) {
+            Some(entry) if entry.end == entry_end => Some(entry.shadow.get_or_insert_with(|| made.clone()).clone()),
+            _ => None,
+        };
+        drop(map);
+        if kept.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &made)) {
+            return kept;
+        }
+        let races = COPY_RACES.fetch_add(1, Ordering::Relaxed) + 1;
+        if races.is_power_of_two() {
+            tracing::info!(races, "title buffer copies made outside the lock for nothing (VICTORY_COPY_OUTSIDE_LOCK)");
+        }
+        // (Dropped here, outside the lock: never handed out.)
+        drop(made);
+        if kept.is_some() {
+            return kept;
         }
     }
     let mut map = buffers();
@@ -6212,107 +6466,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
-        let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
-        // memory that the CPU maps, no CPU's side, nothing sent, and what
-        // shaders write stays there ([`wc_bar`]).
-        if wc_bar()
-            && len >= wc_bar_min()
-            && is_write_combined(key.0, len)
-            && let Some((buffer, data)) = wc_mapped_for(size)
-        {
-            crate::host::name(&buffer, || {
-                format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
-            });
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "a write-combined buffer's host copy is in card memory the CPU maps"
-            );
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-            shadow.mapped = true;
-            *shadow.wc.get_mut() = 2;
-            entry.shadow = Some(Arc::new(shadow));
-            return entry.shadow.clone();
-        }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                // (Small ones, `VICTORY_CARD_BUFFERS_MIN_KB`, are thousands,
-                // most made in the frame a scene starts: counted on the line
-                // "small title buffers on the card", named in the debug log.)
-                if crate::card_small::is_small(size) {
-                    tracing::debug!(
-                        start = format_args!("{:#x}", key.0),
-                        len,
-                        "a small buffer's host copy is in the card's memory"
-                    );
-                } else {
-                    tracing::info!(
-                        start = format_args!("{:#x}", key.0),
-                        len,
-                        "a buffer's host copy is in the card's memory"
-                    );
-                }
-                let card = Card {
-                    staging: buffer,
-                    before: std::sync::OnceLock::new(),
-                    before_lock: Mutex::new(()),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
-                    size,
-                };
-                (on_card, Some(card))
-            }
-            None => (buffer, None),
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
-        }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            carded(&shadow);
-        }
+        let shadow = made_copy(key.0, entry.end - key.0)?;
+        carded(&shadow);
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
