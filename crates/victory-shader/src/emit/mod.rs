@@ -86,6 +86,8 @@ mod console_ranges;
 mod console_ranges_tests;
 mod container;
 #[cfg(all(test, windows))]
+mod cube_array_tests;
+#[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
@@ -300,6 +302,15 @@ static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
 /// counted: a first run with the switch on translates every program anew.)
 pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `VICTORY_CUBE_ARRAYS=1` (off by default; after ReVIctory f60e7a7,
+/// zeex64): a cube array's accesses, which the console compiler writes as 2D
+/// array ones, are translated as cube array ones (`lower`'s `cube.rs`), and
+/// a cube's level query translates. Part of the translation: the shader
+/// cache keys on it while it is on (`victory-gpu`'s `shader_cache`).
+pub fn cube_arrays() -> bool {
+    lower::cube_arrays_on()
 }
 
 /// Which of a translated program's group barriers wait for the whole
@@ -1189,16 +1200,30 @@ fn emit_program_plain(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let l = lower::lower(&lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
+    // With `VICTORY_CUBE_ARRAYS=1`: the resource kinds the console compiler
+    // noted for the descriptor loads (it notes some of them), which tell a
+    // cube array's 2D-array accesses (`cube.rs`).
+    let view_kinds = if lower::cube_arrays_on() {
+        c.part(FourCC::DXIL)
+            .and_then(|d| crate::native::program_notes(d.data).ok())
+            .and_then(|notes| notes.into_iter().find(|n| n.stage == native.stage))
+            .map(|n| n.descriptor_loads.iter().map(|d| (d.at, d.kind)).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let l = lower::with_view_kinds(view_kinds, || {
+        lower::lower(&lower::Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs,
+            outputs,
+            prims,
+            mesh_stride,
+        })
     })?;
     let counted = match early {
         EarlyDepth::NotAsked => None,

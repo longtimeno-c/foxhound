@@ -150,6 +150,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_ISA_EXACT=1");
             bytes.push(0);
         }
+        // So is `VICTORY_CUBE_ARRAYS=1` (cube arrays read as cube arrays,
+        // docs/revictory-ports.md), likewise only while it is on.
+        if victory_shader::emit::cube_arrays() {
+            tracing::info!("VICTORY_CUBE_ARRAYS=1: a cube array's accesses are translated as cube array ones");
+            bytes.extend_from_slice(b"VICTORY_CUBE_ARRAYS=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

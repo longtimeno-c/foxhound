@@ -110,6 +110,16 @@ $presets = [ordered]@{
     'recheck-shown' = @{ VICTORY_RECHECK_SHOWN = '1' }
     # docs/splash.md: the startup intro movie skipped (a boot-time change: compare the time to the first world frame)
     'skip-intro'    = @{ VICTORY_SKIP_INTRO = '1' }
+    # docs/revictory-ports.md (ports2): write-watch ranges joined only under 512 KiB apart, on every asking
+    'ask-near'      = @{ VICTORY_ASK_NEAR = '1' }
+    # docs/revictory-ports.md: a title buffer's first copy made outside the buffer map's lock
+    'copy-unlocked' = @{ VICTORY_COPY_OUTSIDE_LOCK = '1' }
+    # docs/revictory-ports.md: 4096 remembered buffer lookups a thread, not 1024
+    'found-wide'    = @{ VICTORY_FOUND_WIDE = '1' }
+    # docs/revictory-ports.md: the refresh helpers' jobs counted done on an atomic, not a lock
+    'wide-latch'    = @{ VICTORY_WIDE_LATCH = '1' }
+    # docs/revictory-ports.md: cube array reads as cube arrays (a picture fix in reflections: look, don't time; retranslates)
+    'cube-arrays'   = @{ VICTORY_CUBE_ARRAYS = '1' }
     # both, plus DLSS Performance's smaller scene targets (a different picture: compare with base at -Dlss performance)
     'vram-fit'      = @{ VICTORY_FRESH_FIRST = '1'; VICTORY_RECHECK_SHOWN = '1'; VICTORY_DLSS_MODE = 'performance' }
     # docs/dropped-draws.md: conversions and SCC as the console's ISA has them (ReVIctory a892756, 9c99926; translates every shader again once)
