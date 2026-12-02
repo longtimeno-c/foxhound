@@ -3177,63 +3177,6 @@ impl CardPlan {
             }
         }
     }
-
-    /// With `VICTORY_GPU_RO_CHECK=1`: a warning for each piece the compare
-    /// found changed that overlaps title memory with a read-only GPU
-    /// protection (shaders should not have written it, so leaving such
-    /// memory out of declared writes would lose nothing).
-    ///
-    /// With `VICTORY_GPU_RO_GUARD=1` (and the skip): the same look at the
-    /// ranges it kept whole, and a changed piece in read-only memory turns
-    /// the skip off for the run (`shadow::gpu_ro_guard_trip`, one warning).
-    fn gpu_readonly_found(&self, differs: &[u32]) {
-        if !crate::shadow::gpu_ro_looked_at() {
-            return;
-        }
-        let checking = crate::shadow::gpu_ro_check();
-        static WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        for r in self.ranges.iter().filter(|r| !r.picked && r.compared) {
-            let (base, len) = r.shadow.span();
-            for p in 0..r.span.pieces {
-                if !differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)) {
-                    continue;
-                }
-                let (from, to) = r.shadow.card_piece(&r.span, p);
-                let at = base + from as u64;
-                let n = (to - from) as u64;
-                if crate::shadow::overlaps_gpu_readonly(at, n) {
-                    if !checking {
-                        // Only a piece wholly in read-only memory trips the guard (only a range kept
-                        // whole declares one); a straddling piece is counted.
-                        if !crate::shadow::within_gpu_readonly(at, n) {
-                            crate::shadow::gpu_ro_guard_straddle();
-                            continue;
-                        }
-                        if crate::shadow::gpu_ro_guard_trip() {
-                            tracing::warn!(
-                                piece = format_args!("{at:#x}..{:#x}", at + n),
-                                declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
-                                copy = format_args!("{base:#x}+{len:#x}"),
-                                "VICTORY_GPU_RO_GUARD: a range kept whole changed in memory with a read-only GPU protection: \
-                                 the skip of such memory is off for the rest of the run"
-                            );
-                        }
-                        return;
-                    }
-                    let hit = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
-                    if hit <= 16 || hit.is_power_of_two() {
-                        tracing::warn!(
-                            hit,
-                            piece = format_args!("{at:#x}..{:#x}", at + n),
-                            declared = format_args!("{:#x}..{:#x}", r.declared.0, r.declared.1),
-                            copy = format_args!("{base:#x}+{len:#x}"),
-                            "VICTORY_GPU_RO_CHECK: the compare found changed bytes in memory with a read-only GPU protection"
-                        );
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// What a submission does for copies in the card's memory.
@@ -5143,6 +5086,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod card_sets;
+use card_sets::{AddressSet, card_sets, not_among};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -5150,6 +5095,7 @@ mod panel;
 mod textbox;
 mod place;
 mod plan;
+mod ro_found;
 pub(crate) mod present_aside;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -9865,29 +9811,6 @@ pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::Build
 #[derive(Default)]
 pub(crate) struct AddressHash(u64);
 
-/// A set of addresses (of copies, of buffers) with [`AddressHash`]: the membership tests of a
-/// submission's copies in one look each, where a scan of the list was one per pair (some
-/// thousands of copies a submission).
-type AddressSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>;
-
-/// Whether a submission's copies in the card's memory are matched by address sets
-/// ([`AddressSet`], [`not_among`]) instead of scans of the lists (`VICTORY_CARD_SETS=1`; off by
-/// default: the scans, as before). Upstream 4b1b8da (readmet3xt-lab, after the idea of SandBar
-/// 904002031), unswitched there: the same copies are kept in the same order, so the same lists are
-/// recorded; per submission some thousands of copies were scanned against some thousands, about
-/// 48 submissions a frame, on the submitting thread. Read once.
-fn card_sets() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SETS").is_some_and(|v| v == "1"))
-}
-
-/// The items of `items` whose key (`key`) is not among `listed`, in their order: what
-/// `items.filter(|i| !listed.any(|l| l == key(i)))` gives, in one pass over each.
-fn not_among<T>(items: impl Iterator<Item = T>, listed: impl Iterator<Item = usize>, key: impl Fn(&T) -> usize) -> Vec<T> {
-    let listed: AddressSet = listed.collect();
-    items.filter(|i| !listed.contains(&key(i))).collect()
-}
-
 impl std::hash::Hasher for AddressHash {
     fn finish(&self) -> u64 {
         self.0
@@ -10238,20 +10161,7 @@ fn wide_refresh_enabled(setting: Option<&str>, logical_cpus: Option<usize>) -> b
 }
 
 #[cfg(test)]
-mod wide_refresh_tests {
-    use super::wide_refresh_enabled;
-
-    #[test]
-    fn parallel_refresh_is_default_on_multicore_and_can_be_overridden() {
-        assert!(wide_refresh_enabled(None, Some(4)));
-        assert!(wide_refresh_enabled(None, Some(16)));
-        assert!(!wide_refresh_enabled(None, Some(2)));
-        assert!(!wide_refresh_enabled(None, None));
-        assert!(wide_refresh_enabled(Some("1"), Some(1)));
-        assert!(!wide_refresh_enabled(Some("0"), Some(16)));
-        assert!(wide_refresh_enabled(Some("auto"), Some(4)));
-    }
-}
+mod wide_refresh_tests;
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
 /// range that covers them: done before a step that writes title memory or
@@ -10419,71 +10329,7 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 }
 
 #[cfg(test)]
-mod written_spans_tests {
-    use super::{Touch, front_spans, split, written_spans};
-
-    #[test]
-    fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
-        use Touch::{Nothing, Part, Refresh, Write};
-        let found = front_spans(
-            [
-                Refresh(1, 10, 20),
-                Refresh(1, 12, 25),
-                Refresh(2, 0, 5),
-                Nothing,
-                Write(1),
-                // (Around what the part's own shaders write.)
-                Refresh(1, 0, 100),
-                Write(3),
-                Refresh(3, 1, 2),
-                Refresh(4, 7, 9),
-                Part,
-                // The next part's bytes under the first one's writes.
-                Refresh(1, 30, 40),
-                Write(4),
-                Refresh(4, 0, 9),
-            ]
-            .into_iter(),
-        );
-        assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
-    }
-
-    #[test]
-    fn a_submission_is_cut_between_its_lists() {
-        // Lists c and e are in neither half's order: they go with the first.
-        let Ok([first, second]) = split(vec!['a', 'b', 'c', 'd', 'e'], vec![1, 3, 0], 1) else {
-            panic!("no list is named twice");
-        };
-        let run = |(lists, order): &(Vec<char>, Vec<usize>)| order.iter().map(|&i| lists[i]).collect::<String>();
-        assert_eq!((run(&first), run(&second)), ("b".into(), "da".into()));
-        assert_eq!(first.0.len() + second.0.len(), 5);
-        assert!(split(vec!['a', 'b'], vec![0, 1, 0], 2).is_err());
-        assert!(split(vec!['a', 'b'], vec![0, 1], 0).is_err());
-    }
-
-    #[test]
-    fn what_is_written_is_refreshed_ahead_up_to_its_write() {
-        use Touch::{Nothing, Refresh, Write};
-        let mut found = written_spans(
-            [
-                Refresh(1, 10, 20),
-                Refresh(2, 0, 5),
-                Nothing,
-                Refresh(1, 30, 40),
-                Write(1),
-                Refresh(1, 0, 100),
-                Write(3),
-                Refresh(3, 1, 2),
-                Refresh(4, 7, 9),
-                Write(4),
-                Write(2),
-            ]
-            .into_iter(),
-        );
-        found.sort_unstable();
-        assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
-    }
-}
+mod written_spans_tests;
 
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
@@ -13312,55 +13158,7 @@ mod spare {
 }
 
 #[cfg(test)]
-mod list_upload_tests {
-    use super::{LIST_UPLOAD_POOL, LIST_UPLOAD_POOL_LIMIT, give_list_uploads, take_list_upload};
-    use windows::core::Interface;
-
-    #[test]
-    fn list_upload_pool_recycles_sole_refs_and_respects_budget() {
-        let Some(host) = super::host() else { return };
-        // Clear any leftover entries from other tests in this process.
-        {
-            let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            pool.0.clear();
-            pool.1 = 0;
-        }
-        // Sole reference returns to pool and is recycled for matching size/kind.
-        let u = take_list_upload(host, 200 << 10, false).expect("list upload");
-        assert_eq!(u.size, 256 << 10);
-        let raw = u.buffer.as_raw();
-        give_list_uploads(vec![u]);
-        let recycled = take_list_upload(host, 200 << 10, false).expect("recycled upload");
-        assert_eq!(recycled.buffer.as_raw(), raw);
-        drop(recycled);
-
-        // Extra reference prevents recycling so shared mappings cannot be aliased.
-        let held = take_list_upload(host, 512 << 10, true).expect("shared list upload");
-        let held_raw = held.buffer.as_raw();
-        let extra = held.buffer.clone();
-        give_list_uploads(vec![held]);
-        {
-            let pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(pool.0.iter().all(|x| x.buffer.as_raw() != held_raw));
-        }
-        drop(extra);
-
-        // Returning buffers beyond LIST_UPLOAD_POOL_LIMIT stays bounded.
-        let mut many = Vec::new();
-        for _ in 0..5 {
-            many.push(take_list_upload(host, LIST_UPLOAD_MAX_TEST, false).expect("16 MiB upload"));
-        }
-        give_list_uploads(many);
-        {
-            let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(pool.1 <= LIST_UPLOAD_POOL_LIMIT);
-            pool.0.clear();
-            pool.1 = 0;
-        }
-    }
-
-    const LIST_UPLOAD_MAX_TEST: u64 = 16 << 20;
-}
+mod list_upload_tests;
 
 #[cfg(test)]
 mod refresh_tests {
@@ -14258,63 +14056,5 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
-    }
-}
-
-#[cfg(test)]
-mod address_set_tests {
-    use super::*;
-
-    /// The scan it replaces.
-    fn not_among_by_scan(items: &[(usize, u32)], listed: &[usize]) -> Vec<(usize, u32)> {
-        items.iter().filter(|i| !listed.contains(&i.0)).copied().collect()
-    }
-
-    /// A small generator of mixed inputs: repeats, overlaps, addresses 16 apart as copies' are.
-    fn mixed(seed: u64, n: usize, spread: usize) -> Vec<usize> {
-        let mut x = seed;
-        (0..n)
-            .map(|_| {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                0x1_0000_0000 + ((x >> 33) as usize % spread) * 16
-            })
-            .collect()
-    }
-
-    #[test]
-    fn not_among_gives_what_the_scan_gave_in_the_same_order() {
-        for (seed, n, m, spread) in [(1, 0, 5, 10), (2, 7, 0, 10), (3, 50, 50, 40), (4, 300, 120, 200), (5, 1000, 1000, 5000)] {
-            let items: Vec<(usize, u32)> = mixed(seed, n, spread).into_iter().enumerate().map(|(k, a)| (a, k as u32)).collect();
-            let listed = mixed(seed + 100, m, spread);
-            let by_set = not_among(items.iter().copied(), listed.iter().copied(), |i| i.0);
-            assert_eq!(by_set, not_among_by_scan(&items, &listed), "seed {seed}");
-        }
-    }
-
-    #[test]
-    fn an_address_set_inserts_once() {
-        let mut s = AddressSet::default();
-        assert!(s.insert(0x1000));
-        assert!(!s.insert(0x1000));
-        assert!(s.contains(&0x1000) && !s.contains(&0x1010));
-    }
-
-    /// A bench by hand (`cargo test -p victory-gpu --lib address_set_tests::bench -- --ignored
-    /// --nocapture`): a submission's sizes, the scan against the set.
-    #[test]
-    #[ignore]
-    fn bench_not_among_against_the_scan() {
-        for n in [256usize, 2048, 8192] {
-            let items: Vec<(usize, u32)> = mixed(7, n, n * 4).into_iter().enumerate().map(|(k, a)| (a, k as u32)).collect();
-            let listed = mixed(8, n, n * 4);
-            let t0 = std::time::Instant::now();
-            let a = not_among_by_scan(&items, &listed);
-            let scan = t0.elapsed();
-            let t1 = std::time::Instant::now();
-            let b = not_among(items.iter().copied(), listed.iter().copied(), |i| i.0);
-            let set = t1.elapsed();
-            assert_eq!(a, b);
-            println!("{n} copies each: scan {scan:?}, set {set:?}");
-        }
     }
 }
