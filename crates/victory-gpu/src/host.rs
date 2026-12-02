@@ -12885,6 +12885,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // The Foxhound mark (icon group 1, from apps/victory/build.rs); none if it is missing.
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(1 as _)).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassExW(&class);

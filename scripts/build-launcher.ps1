@@ -12,7 +12,16 @@ if (-not (Test-Path $csc)) { throw "No $csc (the .NET Framework 4 compiler)." }
 $out = Join-Path $repo 'target\launcher'
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'Foxhound.exe'
-& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\Launcher.cs')
+# The icon: drawn by launcher\Mark.cs (no image is kept in the repository), written to foxhound.ico by a small tool
+# built from that file alone, and given to the compiler as the program's icon.
+$mark = Join-Path $repo 'launcher\Mark.cs'
+$makeIcon = Join-Path $out 'make-icon.exe'
+$ico = Join-Path $out 'foxhound.ico'
+& $csc -nologo -target:exe -platform:x64 -optimize+ -define:MAKE_ICON "-out:$makeIcon" -r:System.dll -r:System.Drawing.dll $mark
+if ($LASTEXITCODE -ne 0) { throw 'the icon tool did not compile' }
+& $makeIcon $ico
+if ($LASTEXITCODE -ne 0) { throw 'the icon was not written' }
+& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" "-win32icon:$ico" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\Launcher.cs') $mark
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
 if ($Package) {

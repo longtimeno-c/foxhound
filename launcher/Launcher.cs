@@ -920,6 +920,9 @@ namespace Foxhound
     {
         bool fitted;
 
+        // Every window of the launcher shows the Foxhound mark (Mark.cs) in its title bar and taskbar button.
+        public ScaledForm() { Icon = Mark.Icon; }
+
         protected override void OnLoad(EventArgs e)
         {
             if (!fitted) { fitted = true; Scaling.Fit(this); }
