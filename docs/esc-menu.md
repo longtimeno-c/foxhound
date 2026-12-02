@@ -3,7 +3,9 @@
 The user's goal: the title's Esc (pause) menu becomes a foxhound menu with **Quit game**, **Chapter select** (jump to
 a chapter or mission) and later **teleport / free roam**. Stage 1 is a foxhound panel beside the title's menu
 (implemented, off by default, not yet tried with the game). Stage 2 is entries inside the title's own menu and a
-real chapter select (research and plan only, below).
+real chapter select: the research is below, and its recommended route, a **chapter library** played through a
+profile of its own, is implemented (launcher always; the panel's page behind `VICTORY_CHAPTERS=1`, off by
+default; not yet tried with the game; see "The chapter library" at the end).
 
 ## Stage 1: foxhound's panel (`VICTORY_ESC_PANEL`, off by default)
 
@@ -156,7 +158,7 @@ another reason.
 
 | Route | How | Effort | Risks |
 |---|---|---|---|
-| 1. Chapter-save library + restart (**recommended next**) | The user keeps whole, unedited saves made at chapter starts (their own, or one from a person they trust, build 1.0.2.1) in `%LOCALAPPDATA%\foxhound\chapters\<label>\`. The panel's Chapter select lists the labels. Choosing one asks the launcher to stop the game, copy that container into a dedicated launcher profile's saves folder (never Profile 1), and start again; the user then loads it from the title's menu. The launcher already has profiles (`Launcher.cs` 711-716) and a clean stop | **2-3 days**: the panel page, a launcher message (the `victory-key` stdout channel works the other way already), the copy with a backup, tests | Low: whole files copied, never edited, and nothing written while the title runs. A donor save is title-parsed data from someone else (free-roam.md). The "cheat used" byte and the title's own integrity checks are untouched |
+| 1. Chapter-save library + restart (**done**, see "The chapter library" below) | The user keeps whole, unedited saves made at chapter starts (their own, or one from a person they trust, build 1.0.2.1) in `%LOCALAPPDATA%\foxhound\chapters\<label>\`. The panel's Chapter select lists the labels. Choosing one asks the launcher to stop the game, copy that container into a dedicated launcher profile's saves folder (never Profile 1), and start again; the user then loads it from the title's menu. The launcher already has profiles (`Launcher.cs` 711-716) and a clean stop | **2-3 days**: the panel page, a launcher message (the `victory-key` stdout channel works the other way already), the copy with a backup, tests | Low: whole files copied, never edited, and nothing written while the title runs. A donor save is title-parsed data from someone else (free-roam.md). The "cheat used" byte and the title's own integrity checks are untouched |
 | 2. Newest-save nudge | Have `xgamesave::report` tell the title that the chosen container is the newest (its `last_modified`), so a "Continue" or "load latest" entry, if the title has one, takes it. Nothing is written | **1 day**, plus one session to see how the title picks its latest save | It may not use the time at all. It changes what the title is told about saves, behind a switch |
 | 3. Mission jump through script globals | Find the mission flow's globals in the script VM and set them | weeks of reverse engineering, with no source to start from | High: broken progress, saved with the next autosave; scripts that expect state that was never set up. Not recommended |
 
@@ -167,3 +169,79 @@ gives it a home: one more page, with the hook gated on `RETAIL_BUILD` and per-si
 
 Open the title's pause menu once past the prologue and write down its entries. A mission replay, "Load game" or a
 chapter list there would change the plan: route 2 or a short how-to may be all that's needed.
+
+## The chapter library (stage 2, route 1; implemented, not yet tried with the game)
+
+A chapter is a folder of whole, unedited save containers. foxhound never makes, edits or decrypts a save: it only
+lists them by their plain header and copies them byte for byte, always after a checked backup, and only into a
+profile of their own.
+
+### Adding chapters
+
+1. Close the game. Open the launcher's **Chapters** window and press **Open chapters folder**
+   (`%LOCALAPPDATA%\foxhound\chapters`; `VICTORY_CHAPTERS_DIR` names another).
+2. Make a folder for the chapter, e.g. `chapters\02 the house\`.
+3. Copy the save's container folder into it whole: a `SARC00NN~<16 hex digits>` folder with `v<N>\0`, `v<N>\1` and
+   `v<N>\manifest` inside, from a saves folder
+   (`%LOCALAPPDATA%\victory\data<-profileN>\<title id>\saves\0009000000000001\<config>\`). The old flat layout
+   (a `SARC00NN` folder of blob files) works too. A `Player~...` container may go with it; settings containers
+   are better left out. Your own saves made at chapter starts are the safe source. A save from someone else must
+   be from build 1.0.2.1 and a person you trust (free-roam.md: a save is data the title parses).
+4. Optionally put a `chapter.txt` beside them:
+
+   ```text
+   name = Chapter 2: the house
+   order = 2
+   ```
+
+   Without one, the folder's name is shown, and chapters are sorted by name after those with an order. A
+   container put straight into `chapters\` is a chapter of its own, named by its save.
+
+### Playing one
+
+- **Launcher, Chapters button** (always there; it acts only on a click): the list shows each chapter's name, its
+  saves' names (from their headers) and the time of the newest. **Play this chapter** asks, then:
+  1. `victory.exe chapter-swap` copies the Chapters profile's whole saves folder to
+     `%LOCALAPPDATA%\foxhound\save-backups\<yyyyMMdd-HHmmss>\saves\` and compares every file byte for byte, with
+     a `from.txt` saying where it came from and how to restore. If that fails, nothing else happens;
+  2. the chapter's containers are copied beside the saves folder (`<config>.chapter-swap\new`) and compared;
+  3. the Chapters profile's story saves (`SARC…`) and any container named as one of the chapter's are moved out,
+     the chapter's moved in, and compared again where they now are. A failed step puts back what the steps
+     before it moved. The moved-out ones are deleted only at the end, when they're in the checked backup;
+  4. the launcher sets **Profile** to "Chapters" (`%LOCALAPPDATA%\victory\data-chapters`) and presses Play. Load
+     the chapter from the game's own load menu.
+
+  Every swap is appended to `save-backups\chapters.log`. Profiles 1-4 are never written: the launcher refuses
+  when the Chapters profile's data folder would be one of theirs (a `VICTORY_DATA_DIR` among the further
+  switches). Before the Chapters profile has started once, its saves folder is placed like another profile's
+  (`<title id>\saves\0009000000000001\<config>`); if no profile has started yet, it asks for one start first.
+  Choose Profile 1 again in the Profile list to go back to your own saves.
+- **In the game, the Esc panel** (`VICTORY_ESC_PANEL=1` or `key`, plus `VICTORY_CHAPTERS=1`): **Play a chapter
+  (library)** lists the same chapters. A chapter asks first (No preselected), then writes `victory-chapter
+  <folder>` on standard output (`%XX` for anything outside printable ASCII) and ends the title through
+  `lifecycle::end_title`, the same clean path as Quit game. The launcher, which reads that output as it reads
+  `victory-key F1`, does steps 1-4 once the game has ended. Started without the launcher
+  (`VICTORY_LAUNCHER_KEYS` unset), the page says it needs the launcher and offers no Yes.
+
+**Restoring:** close the game, then copy the folders in `save-backups\<time>\saves\` back over the Chapters
+profile's saves folder named in `from.txt`.
+
+**Code:**
+- `crates/victory-hle/src/chapters.rs`: the library, the saves folder's place, the swap with its backup and
+  checks, and their tests (made-up containers of our own bytes in temp folders);
+- `crates/victory-hle/src/modules/xgamesave.rs`: `listed_dirs()` (the listing with each container's folder);
+- `crates/victory-hle/src/modules/esc_panel.rs`: the panel's chapter pages;
+- `apps/victory/src/main.rs`: `victory chapters` (tab-separated list) and `victory chapter-swap`;
+- `launcher/Launcher.cs`: the Chapters profile, the Chapters window (`ChaptersForm`, `ChapterLibrary`), the
+  `victory-chapter` line and the play after the game ended.
+
+### What needs a game test
+
+1. A chapter made from your own "(Autosave) Prologue" container: Chapters → Play this chapter. Check the
+   backup folder and `chapters.log`, that the game starts on the Chapters profile, and that its load menu lists
+   the save and loads it.
+2. The same from the Esc panel with `VICTORY_ESC_PANEL=key` and `VICTORY_CHAPTERS=1`: the game quits cleanly
+   ("the Esc panel's Play a chapter: suspending the title" in the log), the launcher puts the chapter in and
+   starts again.
+3. Whether the title's load menu or "Continue" picks the newest save by time: if not, which one it takes when
+   the Chapters profile holds a `Player` container from another profile.

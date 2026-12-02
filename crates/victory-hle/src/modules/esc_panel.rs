@@ -6,6 +6,14 @@
 //! ones included. foxhound cannot make the title load a save; choosing one says
 //! to load it from the title's own load menu.
 //!
+//! With `VICTORY_CHAPTERS=1` as well (off by default), **Play a chapter** lists
+//! the chapter library (`crate::chapters`). Picking one asks first, then tells
+//! the launcher on standard output (`victory-chapter <folder>`) and ends the
+//! title the same clean way; the launcher backs up the "Chapters" profile's
+//! saves, copies the chapter in and starts the game again on that profile.
+//! Without the launcher (`VICTORY_LAUNCHER_KEYS` unset) the page says so and
+//! offers no Yes.
+//!
 //! - `VICTORY_ESC_PANEL=1`: F6, or View and Menu pressed together on a pad,
 //!   opens and closes the panel. Besides, when foxhound guesses that the
 //!   title's pause menu opened (below), a one-line hint is shown beside it.
@@ -33,6 +41,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::xgamesave::{self, Listed};
+use crate::chapters::{self, Chapter};
 
 /// The least draws a frame that count as the title showing its world.
 const SCENE_DRAWS: f64 = 60.0;
@@ -191,9 +200,31 @@ enum Page {
     /// A save of the list, by its place.
     Save(usize),
     Quitting,
+    /// The chapter library (`VICTORY_CHAPTERS`).
+    Chapters,
+    /// A chapter of it, by its place: Yes or No.
+    Chapter(usize),
 }
 
-const MAIN: [&str; 3] = ["BACK TO THE GAME", "CHAPTER SELECT (SAVES)", "QUIT GAME"];
+/// The main page's choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    Back,
+    Saves,
+    Chapters,
+    Quit,
+}
+
+impl Item {
+    fn text(self) -> &'static str {
+        match self {
+            Item::Back => "BACK TO THE GAME",
+            Item::Saves => "CHAPTER SELECT (SAVES)",
+            Item::Chapters => "PLAY A CHAPTER (LIBRARY)",
+            Item::Quit => "QUIT GAME",
+        }
+    }
+}
 
 /// What a poll asks of the caller.
 #[derive(Debug, Default, PartialEq)]
@@ -202,6 +233,8 @@ struct Outcome {
     swallow: bool,
     /// End the title, cleanly.
     quit: bool,
+    /// Ask the launcher for this chapter (its folder), then end the title.
+    chapter: Option<String>,
 }
 
 /// The panel's state.
@@ -218,6 +251,12 @@ struct Panel {
     last_read: Option<Instant>,
     /// The saves folder and its saves, read when the list opens.
     saves: Option<(String, Vec<Listed>)>,
+    /// The chapter page is offered (`VICTORY_CHAPTERS`).
+    chapters_on: bool,
+    /// The launcher started the title and can swap chapters.
+    launcher: bool,
+    /// The chapter library, read when its page opens.
+    chapters: Vec<Chapter>,
 }
 
 impl Panel {
@@ -233,7 +272,25 @@ impl Panel {
             guess: Guess::default(),
             last_read: None,
             saves: None,
+            chapters_on: false,
+            launcher: false,
+            chapters: Vec::new(),
         }
+    }
+
+    /// The main page's choices.
+    fn items(&self) -> Vec<Item> {
+        let mut items = vec![Item::Back, Item::Saves];
+        if self.chapters_on {
+            items.push(Item::Chapters);
+        }
+        items.push(Item::Quit);
+        items
+    }
+
+    /// The main page with the cursor on `item`.
+    fn to_main(&self, item: Item) -> (Page, usize) {
+        (Page::Main, self.items().iter().position(|&i| i == item).unwrap_or(0))
     }
 
     /// One poll of the input: `pad` and whether F6 is down, at `now`;
@@ -286,8 +343,10 @@ impl Panel {
         if back {
             (self.page, self.cursor) = match self.page {
                 Page::Save(i) => (Page::Saves, i),
-                Page::Saves => (Page::Main, 1),
-                _ => (Page::Main, 2),
+                Page::Saves => self.to_main(Item::Saves),
+                Page::Chapter(i) => (Page::Chapters, i),
+                Page::Chapters => self.to_main(Item::Chapters),
+                _ => self.to_main(Item::Quit),
             };
             return out;
         }
@@ -295,18 +354,31 @@ impl Panel {
             return out;
         }
         match (self.page, self.cursor) {
-            (Page::Main, 0) => self.close(),
-            (Page::Main, 1) => {
-                self.saves = Some(saves());
-                (self.page, self.cursor) = (Page::Saves, 0);
-            }
-            (Page::Main, _) => (self.page, self.cursor) = (Page::Quit, 0),
+            (Page::Main, i) => match self.items().get(i) {
+                Some(Item::Back) | None => self.close(),
+                Some(Item::Saves) => {
+                    self.saves = Some(saves());
+                    (self.page, self.cursor) = (Page::Saves, 0);
+                }
+                Some(Item::Chapters) => {
+                    self.chapters = library();
+                    (self.page, self.cursor) = (Page::Chapters, 0);
+                }
+                Some(Item::Quit) => (self.page, self.cursor) = (Page::Quit, 0),
+            },
             (Page::Quit, 1) => {
                 self.page = Page::Quitting;
                 out.quit = true;
             }
-            (Page::Quit, _) => (self.page, self.cursor) = (Page::Main, 2),
+            (Page::Quit, _) => (self.page, self.cursor) = self.to_main(Item::Quit),
             (Page::Saves, i) if i < rows => self.page = Page::Save(i),
+            (Page::Chapters, i) if i < rows => (self.page, self.cursor) = (Page::Chapter(i), 0),
+            (Page::Chapter(i), 1) if self.launcher && i < self.chapters.len() => {
+                self.page = Page::Quitting;
+                out.chapter = Some(self.chapters[i].folder.clone());
+                out.quit = true;
+            }
+            (Page::Chapter(i), _) => (self.page, self.cursor) = (Page::Chapters, i),
             _ => {}
         }
         out
@@ -325,9 +397,12 @@ impl Panel {
     /// Choices on the page.
     fn rows(&self) -> usize {
         match self.page {
-            Page::Main => MAIN.len(),
+            Page::Main => self.items().len(),
             Page::Quit => 2,
             Page::Saves => self.saves.as_ref().map_or(0, |(_, s)| s.len()),
+            Page::Chapters => self.chapters.len(),
+            Page::Chapter(_) if self.launcher => 2,
+            Page::Chapter(_) => 1,
             Page::Save(_) | Page::Quitting => 0,
         }
     }
@@ -345,7 +420,7 @@ impl Panel {
         match self.page {
             Page::Main => {
                 out.extend(["FOXHOUND".into(), String::new()]);
-                out.extend(MAIN.iter().enumerate().map(|(i, t)| choice(i, t)));
+                out.extend(self.items().iter().enumerate().map(|(i, t)| choice(i, t.text())));
                 out.extend([String::new(), "A/ENTER: CHOOSE  B/ESC: CLOSE".into()]);
             }
             Page::Quit => {
@@ -353,6 +428,31 @@ impl Panel {
                 out.extend(["IS LOST.".into(), String::new(), choice(0, "NO"), choice(1, "YES, QUIT")]);
             }
             Page::Quitting => out.push("QUITTING...".into()),
+            Page::Chapters if self.chapters.is_empty() => out.extend(NO_CHAPTERS.iter().map(|&l| l.to_owned())),
+            Page::Chapters => {
+                out.push(format!("PLAY A CHAPTER: {}", self.chapters.len()));
+                let first = self.cursor.saturating_sub(ROWS - 1).min(self.chapters.len().saturating_sub(ROWS));
+                for (i, c) in self.chapters.iter().enumerate().skip(first).take(ROWS) {
+                    out.push(choice(i, &c.name));
+                }
+                out.extend([String::new(), "A: CHOOSE  B: BACK".into()]);
+            }
+            Page::Chapter(i) => {
+                if let Some(c) = self.chapters.get(i) {
+                    out.push(c.name.clone());
+                    if let Some(story) = c.saves.iter().find(|s| s.name.starts_with("SARC")).or(c.saves.first()) {
+                        out.push(format!("SAVE: {}", story.title));
+                    }
+                    out.push(String::new());
+                    if self.launcher {
+                        out.extend(CHAPTER_HELP.iter().map(|&l| l.to_owned()));
+                        out.extend([String::new(), choice(0, "NO"), choice(1, "YES, PLAY THIS CHAPTER")]);
+                    } else {
+                        out.extend(["THIS NEEDS THE LAUNCHER: START THE".into(), "GAME FROM FOXHOUND.EXE.".into()]);
+                        out.extend([String::new(), choice(0, "BACK")]);
+                    }
+                }
+            }
             Page::Saves => match &self.saves {
                 Some((_, saves)) if !saves.is_empty() => {
                     out.push(format!("CHAPTER SELECT: {} SAVES", saves.len()));
@@ -392,6 +492,29 @@ impl Panel {
         out.into_iter().map(|l| fit(&l)).collect()
     }
 }
+
+/// What picking a chapter does.
+const CHAPTER_HELP: [&str; 7] = [
+    "THE GAME QUITS. THE LAUNCHER BACKS UP",
+    "THE CHAPTERS PROFILE'S SAVES, COPIES",
+    "THIS CHAPTER IN AND STARTS THE GAME",
+    "AGAIN ON THAT PROFILE: LOAD IT FROM",
+    "THE GAME'S LOAD MENU. YOUR PROFILE'S",
+    "SAVES ARE NOT TOUCHED. PROGRESS SINCE",
+    "THE LAST SAVE HERE IS LOST.",
+];
+
+/// The chapter page with nothing in the library.
+const NO_CHAPTERS: [&str; 8] = [
+    "PLAY A CHAPTER",
+    "",
+    "NO CHAPTERS YET. PUT A CHAPTER'S SAVE",
+    "FOLDERS (SARC...~...) IN A FOLDER OF",
+    "ITS OWN IN FOXHOUND'S CHAPTERS FOLDER",
+    "(THE LAUNCHER'S CHAPTERS BUTTON).",
+    "",
+    "B: BACK",
+];
 
 /// What a chosen save says: the title has to load it.
 const LOAD_HELP: [&str; 4] = [
@@ -445,6 +568,25 @@ fn saves() -> (String, Vec<Listed>) {
     }
     tracing::info!(folder = %root.display(), saves = saves.len(), "Esc panel: the saves listed (copy a save's folder here, whole, to see it)");
     (root.display().to_string(), saves)
+}
+
+/// The chapter library, logged.
+fn library() -> Vec<Chapter> {
+    let Some(dir) = chapters::library_dir() else {
+        return Vec::new();
+    };
+    let found = chapters::library(&dir);
+    tracing::info!(folder = %dir.display(), chapters = found.len(), "Esc panel: the chapter library listed");
+    found
+}
+
+/// Tells the launcher which chapter to put in once the title has ended.
+fn ask_launcher(folder: &str) {
+    use std::io::Write;
+    tracing::info!(chapter = folder, "the Esc panel's Play a chapter: the launcher is asked for it");
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "victory-chapter {}", chapters::encode(folder));
+    let _ = out.flush();
 }
 
 /// A save's time as `MM-DD HH:MM`, local time; the year too when it is not
@@ -509,7 +651,12 @@ pub(crate) fn poll(pad: Pad, hotkey: bool) -> bool {
     static PANEL: Mutex<Option<Panel>> = Mutex::new(None);
     static SHOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut panel = PANEL.lock().unwrap_or_else(|e| e.into_inner());
-    let panel = panel.get_or_insert_with(|| Panel::new(mode()));
+    let panel = panel.get_or_insert_with(|| {
+        let mut p = Panel::new(mode());
+        p.chapters_on = chapters::on();
+        p.launcher = std::env::var_os("VICTORY_LAUNCHER_KEYS").is_some_and(|v| v == "1");
+        p
+    });
     let out = panel.poll(pad, hotkey, Instant::now(), victory_gpu::overlay::presents_and_draws());
     let lines = panel.lines(SystemTime::now());
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -521,9 +668,15 @@ pub(crate) fn poll(pad: Pad, hotkey: bool) -> bool {
         }
         *shown = lines;
     }
+    if let Some(folder) = &out.chapter {
+        ask_launcher(folder);
+    }
     if out.quit {
         #[cfg(windows)]
-        super::lifecycle::end_title("the Esc panel's Quit game", Box::new(|| {}));
+        super::lifecycle::end_title(
+            if out.chapter.is_some() { "the Esc panel's Play a chapter" } else { "the Esc panel's Quit game" },
+            Box::new(|| {}),
+        );
     }
     out.swallow
 }
@@ -608,6 +761,53 @@ mod tests {
         press(&mut p, Pad { b: true, ..Pad::default() }, t);
         press(&mut p, Pad { b: true, ..Pad::default() }, t);
         assert!(!p.focused);
+    }
+
+    #[test]
+    fn a_chapter_asks_first_and_then_the_launcher() {
+        let t = Instant::now();
+        let chapter = |folder: &str| Chapter {
+            dir: folder.into(),
+            folder: folder.into(),
+            name: folder.into(),
+            order: None,
+            saves: vec![chapters::Save { dir: folder.into(), name: "SARC0003".into(), title: "Chapter Two".into(), written: None }],
+        };
+        // Off: the main page as before.
+        let mut p = Panel::new(Mode::Key);
+        assert_eq!(p.items(), [Item::Back, Item::Saves, Item::Quit]);
+        p.chapters_on = true;
+        p.launcher = true;
+        p.poll(Pad::default(), true, t, (0, 0));
+        assert_eq!(p.rows(), 4);
+        (p.page, p.cursor) = (Page::Chapters, 0);
+        p.chapters = vec![chapter("one"), chapter("two")];
+        press(&mut p, Pad { down: true, ..Pad::default() }, t);
+        assert!(press(&mut p, Pad { a: true, ..Pad::default() }, t).chapter.is_none());
+        assert_eq!((p.page, p.cursor), (Page::Chapter(1), 0));
+        assert!(p.lines(SystemTime::now()).iter().any(|l| l == "SAVE: CHAPTER TWO"));
+        // No is first; it goes back to the list.
+        assert!(press(&mut p, Pad { a: true, ..Pad::default() }, t).chapter.is_none());
+        assert_eq!((p.page, p.cursor), (Page::Chapters, 1));
+        press(&mut p, Pad { a: true, ..Pad::default() }, t);
+        press(&mut p, Pad { down: true, ..Pad::default() }, t);
+        let out = press(&mut p, Pad { a: true, ..Pad::default() }, t);
+        assert_eq!(out.chapter.as_deref(), Some("two"));
+        assert!(out.quit && p.page == Page::Quitting);
+        // Without the launcher there is no Yes.
+        let mut p = Panel::new(Mode::Key);
+        (p.chapters_on, p.focused, p.page, p.cursor) = (true, true, Page::Chapter(0), 0);
+        p.chapters = vec![chapter("one")];
+        assert_eq!(p.rows(), 1);
+        press(&mut p, Pad { down: true, ..Pad::default() }, t);
+        let out = press(&mut p, Pad { a: true, ..Pad::default() }, t);
+        assert!(out.chapter.is_none() && !out.quit);
+        assert_eq!(p.page, Page::Chapters);
+        // B from the list goes back to its line on the main page.
+        press(&mut p, Pad { b: true, ..Pad::default() }, t);
+        assert_eq!((p.page, p.cursor), (Page::Main, 2));
+        assert!(p.lines(SystemTime::now()).iter().all(|l| l.len() <= WIDTH));
+        assert!(CHAPTER_HELP.iter().chain(NO_CHAPTERS.iter()).all(|l| l.len() <= WIDTH && fit(l) == *l));
     }
 
     /// Readings every 250 ms at `draws` a frame, two frames each.
