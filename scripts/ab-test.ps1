@@ -180,6 +180,8 @@ $presets = [ordered]@{
     'ro-skip'       = @{ VICTORY_GPU_RO_SKIP = '1'; VICTORY_GPU_RO_GUARD = '1' }
     # docs/upstream-083.md (upstream 1902202, #367 refresh half, + ffba3b7): refreshes confirm unchanged copies without their lock
     'refresh-min'   = @{ VICTORY_REFRESH_MIN = '1' }
+    # docs/upstream-083.md (upstream 4b1b8da): a submission's copies in card memory matched by address sets, not scans
+    'card-sets'     = @{ VICTORY_CARD_SETS = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
