@@ -214,6 +214,45 @@ pub fn early_depth() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_ISA_EXACT=1`: three instruction groups follow the RDNA2 ISA
+/// rather than the host's default (after ReVIctory a892756 and 9c99926,
+/// found there by generated ISA tests):
+/// - `v_cvt_u32_f32`, `v_cvt_i32_f32`, `v_cvt_flr_i32_f32` and
+///   `v_cvt_rpi_i32_f32` saturate in the DXIL itself (NaN to 0, past the range
+///   to its top). A conversion out of range is undefined in DXIL and a driver
+///   may fold it with what follows; the title's culling programs turn
+///   `ceil(log2(x))` into the level of the depth pyramid they read.
+/// - `s_min_*`/`s_max_*` set SCC to whether src0 was picked, not to "the
+///   result is not zero".
+/// - `s_lshl1..4_add_u32` set SCC to the carry out of the 64-bit sum.
+///
+/// Off by default: not measured with the title on the host (a wrong culling
+/// level hides things, docs/dropped-draws.md). Part of the translation: the
+/// shader cache keys on it while it is on (`victory-gpu`'s `shader_cache`).
+pub fn isa_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ISA_EXACT_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ISA_EXACT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`isa_exact`] for the tests of one thread.
+    static ISA_EXACT_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`isa_exact`] set to `on` on this thread (tests).
+#[cfg(test)]
+pub(crate) fn with_isa_exact<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    ISA_EXACT_FOR_TESTS.with(|c| c.set(Some(on)));
+    let out = f();
+    ISA_EXACT_FOR_TESTS.with(|c| c.set(None));
+    out
+}
+
 /// What a pixel program gets of its console code's early depth test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EarlyDepth {

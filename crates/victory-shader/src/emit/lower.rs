@@ -6739,9 +6739,21 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let n = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(n);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                if super::isa_exact() {
+                    // SCC: the 64-bit sum (a << n) + b overflows 32 bits (RDNA2
+                    // ISA; ReVIctory 9c99926), not "the result is not zero".
+                    let (back, z) = (self.s.m.i32(32 - n), self.s.m.i32(0));
+                    let out = self.s.m.bin(c, Bin::LShr, a, back);
+                    let shifted_out = self.s.m.cmp(c, pred::NE, out, z);
+                    let wrapped = self.s.m.cmp(c, pred::IULT, r, t);
+                    (r, Some(self.s.m.bin(c, Bin::Or, shifted_out, wrapped)))
+                } else {
+                    (r, None)
+                }
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -6752,7 +6764,9 @@ impl<'a> Lower<'a> {
                     _ => pred::SGT,
                 };
                 let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                // SCC with `VICTORY_ISA_EXACT=1`: whether src0 was picked (RDNA2
+                // ISA; ReVIctory 9c99926), not "the result is not zero".
+                (self.s.m.select(c, t, a, b), super::isa_exact().then_some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -9247,12 +9261,38 @@ impl<'a> Lower<'a> {
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
+                // `VICTORY_ISA_EXACT=1` does it in the DXIL as well (ReVIctory
+                // a892756, 9c99926): in DXIL's own terms a conversion out of
+                // range is undefined and a driver may fold it with what follows.
+                // The bound converted is the largest float below the range, so
+                // a number past it is set to the range's top afterwards.
+                let mut over = None;
+                if super::isa_exact() {
+                    let (low, high, top) = if name == "v_cvt_u32_f32" {
+                        (0.0f32, 4_294_967_040.0f32, u32::MAX)
+                    } else {
+                        (-2_147_483_648.0f32, 2_147_483_520.0f32, i32::MAX as u32)
+                    };
+                    let nan = self.is_nan_f32(a);
+                    let low = self.s.m.f32(low.to_bits());
+                    let high = self.s.m.f32(high.to_bits());
+                    // (DXIL's FMax, 35, and FMin, 36.)
+                    let t = self.binary(35, a, low);
+                    let t = self.binary(36, t, high);
+                    let zero = self.s.m.f32(0);
+                    over = Some((self.s.m.cmp(c, pred::OGT, a, high), top));
+                    a = self.s.m.select(c, nan, zero, t);
+                }
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
                 } else {
                     Cast::FpToSi
                 };
-                let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                if let Some((over, top)) = over {
+                    let top = self.s.m.i32(top);
+                    r = self.s.m.select(c, over, top, r);
+                }
                 int(self, r)
             }
             "v_cvt_f32_f64" => {

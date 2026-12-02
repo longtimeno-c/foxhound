@@ -11510,6 +11510,9 @@ impl Meter {
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
         let drops = crate::pipeline::take_drops();
+        // The same drops by pipeline, and the structure builder's share of them.
+        let (dropped_by, builder) = crate::pipeline::take_drop_tally(8);
+        let builder = builder as f64 / frames;
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             tracing::info!(
@@ -11760,7 +11763,8 @@ impl Meter {
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                 dropped {dropped:.0} without a host pipeline ({builder:.0} of all the drops stages of the \
+                 ray-tracing structure builder, which is off; {making} being made) and \
                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
                  ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
@@ -11805,6 +11809,11 @@ impl Meter {
             // with no pipeline being made and no reason in its log).
             for (why, n) in drops.iter().take(if cfg!(feature = "diagnostics") { 40 } else { 12 }) {
                 tracing::info!("dropped {:.1}/frame: {why}", *n as f64 / frames);
+            }
+            // And which pipelines, most first (docs/dropped-draws.md): the
+            // reasons alone did not say what was missing from the picture.
+            for (pipeline, n) in &dropped_by {
+                tracing::info!("dropped by pipeline {:.1}/frame: {pipeline}", *n as f64 / frames);
             }
             // The card's memory by what holds it, once a minute: its use grows
             // past the budget over a session while the texture pool stays flat

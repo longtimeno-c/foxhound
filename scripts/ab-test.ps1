@@ -94,6 +94,8 @@ $presets = [ordered]@{
     'recheck-shown' = @{ VICTORY_RECHECK_SHOWN = '1' }
     # both, plus DLSS Performance's smaller scene targets (a different picture: compare with base at -Dlss performance)
     'vram-fit'      = @{ VICTORY_FRESH_FIRST = '1'; VICTORY_RECHECK_SHOWN = '1'; VICTORY_DLSS_MODE = 'performance' }
+    # docs/dropped-draws.md: conversions and SCC as the console's ISA has them (ReVIctory a892756, 9c99926; translates every shader again once)
+    'isa-exact'     = @{ VICTORY_ISA_EXACT = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

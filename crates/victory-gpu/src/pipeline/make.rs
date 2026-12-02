@@ -304,6 +304,53 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Draws and dispatches (direct and indirect) dropped since the last
+/// [`take_tally`], by pipeline: the pipeline, how many, and whether it is a
+/// stage of the ray-tracing structure builder. Every build: the reasons line
+/// (`pipeline::take_drops`) says why draws were dropped, not which pipelines
+/// they were, and the 200-1,000 a frame a play session dropped "without a host
+/// pipeline" after a full warm-up were no pipeline the log named
+/// (docs/dropped-draws.md).
+type Tally = std::collections::HashMap<usize, (Arc<Pending>, u64, bool)>;
+static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
+
+/// Counts one dropped draw or dispatch of `p` (see [`TALLY`]). Called where a
+/// drop is counted (`pipeline::note_drop`, the builder's stages, indirect
+/// executions without a host pipeline), not in [`ready`], which other code
+/// asks too.
+pub(crate) fn tally(p: &Arc<Pending>, builder: bool) {
+    let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = tally
+        .get_or_insert_with(Default::default)
+        .entry(Arc::as_ptr(p) as usize)
+        .or_insert_with(|| (p.clone(), 0, builder));
+    entry.1 += 1;
+}
+
+/// The drops counted since the last call: the `top` pipelines with the most,
+/// each as its shader hashes, the count and why; and how many of all were the
+/// structure builder's stages.
+pub(crate) fn take_tally(top: usize) -> (Vec<(String, u64)>, u64) {
+    let tally = TALLY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let builder = tally.values().filter(|(_, _, b)| *b).map(|(_, n, _)| n).sum();
+    let mut all: Vec<_> = tally.into_values().collect();
+    // Ties by hashes, so that the lines do not change with the map's order.
+    all.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| hashes(&a.0).cmp(&hashes(&b.0))));
+    let named = all
+        .into_iter()
+        .take(top)
+        .map(|(p, n, builder)| {
+            let why = if builder {
+                "a stage of the ray-tracing structure builder, which is off".to_owned()
+            } else {
+                missing(&p).unwrap_or_else(|| "has a host pipeline, its binding or buffers failed".to_owned())
+            };
+            (format!("{} ({why})", hashes(&p)), n)
+        })
+        .collect();
+    (named, builder)
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {

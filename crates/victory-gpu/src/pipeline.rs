@@ -585,9 +585,30 @@ pub(crate) fn note_drop(this: This) {
         if let Some(hash) = skipped_shader(p) {
             return note_why(format!("skipped shader {hash}"));
         }
+        make::tally(&p.host, p.builder);
         make::missing(&p.host).unwrap_or_else(|| format!("has a host pipeline, its binding or buffers failed: {}", make::hashes(&p.host)))
     };
     note_why(why);
+}
+
+/// Counts a dropped draw or dispatch of `this` by pipeline only, where no
+/// reason is counted with it: the structure builder's stages (their reason is
+/// counted by the caller), indirect executions without a host pipeline in
+/// release builds.
+#[cfg(windows)]
+pub(crate) fn tally_drop(this: This) {
+    if !this.is_null() {
+        let p = pipeline(this);
+        make::tally(&p.host, p.builder);
+    }
+}
+
+/// The pipelines with the most drops since the last call, at most `top`, as
+/// (shader hashes and why, count), and the drops of the structure builder's
+/// stages among all (`make::take_tally`; for the frame line).
+#[cfg(windows)]
+pub(crate) fn take_drop_tally(top: usize) -> (Vec<(String, u64)>, u64) {
+    make::take_tally(top)
 }
 
 /// Counts a draw or dispatch dropped for `why`.

@@ -475,6 +475,58 @@ fn normalized_codes_truncate_back_to_themselves() {
     }
 }
 
+/// `VICTORY_ISA_EXACT=1` (after ReVIctory 9c99926): `v_cvt_u32_f32` and
+/// `v_cvt_i32_f32` saturate as RDNA2 does, NaN to 0 and past the range to
+/// its top, in the DXIL itself.
+#[test]
+fn exact_float_to_integer_conversions_saturate_to_the_range_top() {
+    let inf = f32::INFINITY.to_bits();
+    let cases: [(u32, u32, u32); 7] = [
+        // (input, v_cvt_u32_f32, v_cvt_i32_f32)
+        (inf, u32::MAX, i32::MAX as u32),
+        (f32::NEG_INFINITY.to_bits(), 0, i32::MIN as u32),
+        (f32::NAN.to_bits(), 0, 0),
+        (4_294_967_296.0f32.to_bits(), u32::MAX, i32::MAX as u32),
+        (2_147_483_648.0f32.to_bits(), 0x8000_0000, i32::MAX as u32),
+        ((-1.5f32).to_bits(), 0, (-1i32) as u32),
+        (7.75f32.to_bits(), 7, 7),
+    ];
+    let inputs = cases.map(|(x, ..)| [x, 0, 0, 0]);
+    for (opcode, unsigned) in [(0x07, true), (0x08, false)] {
+        let shader = super::with_isa_exact(true, || build_valu_cs(&[vop1(opcode, 0, vgpr(1))]));
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            let (x, u, s) = cases[i];
+            let want = if unsigned { u } else { s };
+            assert_eq!(got, want, "{backend}: opcode {opcode:#x} of {x:#010x}");
+        });
+    }
+}
+
+/// `VICTORY_ISA_EXACT=1` (after ReVIctory 9c99926): `s_min_u32` sets SCC to
+/// whether src0 was picked, `s_lshl1_add_u32` to the carry out of the sum.
+#[test]
+fn exact_scalar_min_and_shift_add_set_scc_as_the_isa() {
+    let scc_of = |op: u8| {
+        super::with_isa_exact(true, || {
+            build_valu_cs(&[
+                sop2(op, 16, 0, 1),       // op s16, s0, s1
+                sop2(0x0a, 17, 129, 128), // s_cselect_b32 s17, 1, 0
+                vop1(1, 0, sgpr(17)),     // v_mov_b32 v0, s17
+            ])
+        })
+    };
+    // s_min_u32: src0 picked when it is the smaller (ties: src1).
+    let min_cases = [([1, 2, 0, 0], 1), ([2, 1, 0, 0], 0), ([0, 5, 0, 0], 1), ([3, 3, 0, 0], 0)];
+    run_cases(&scc_of(0x07), &min_cases.map(|(i, _)| i), |backend, i, _, got| {
+        assert_eq!(got, min_cases[i].1, "{backend}: s_min_u32 SCC, case {i}");
+    });
+    // s_lshl1_add_u32: (s0 << 1) + s1 carries out of 32 bits.
+    let add_cases = [([1, 1, 0, 0], 0), ([0x8000_0000, 0, 0, 0], 1), ([0x7fff_ffff, 2, 0, 0], 1), ([0, 0, 0, 0], 0)];
+    run_cases(&scc_of(0x2e), &add_cases.map(|(i, _)| i), |backend, i, _, got| {
+        assert_eq!(got, add_cases[i].1, "{backend}: s_lshl1_add_u32 SCC, case {i}");
+    });
+}
+
 #[test]
 fn packed_add_selects_halves_of_inline_constants() {
     // Add the inline constant 1/(2*pi) to v1 (zero) to read back its two halves.

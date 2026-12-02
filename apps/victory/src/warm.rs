@@ -115,6 +115,12 @@ pub fn run(
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+    // The pipelines that get no host pipeline (a shader that does not
+    // translate, or the driver refused it), named with their shaders: the
+    // count alone ("22 have no host pipeline") did not say which, nor whether
+    // a run draws with them (docs/dropped-draws.md). Written to
+    // `warm-refused.txt` at the end: key, then `stage:hash` joined by `+`.
+    let refused_out = Mutex::new(Vec::<String>::new());
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
@@ -124,9 +130,12 @@ pub fn run(
                 {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
+                        let (made, ended) = child(rest, |n, ms, there, shaders| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                            }
+                            if !there {
+                                lock(&refused_out).push(format!("{} {shaders}", keys[n]));
                             }
                             let mut state = lock(&state);
                             state.0.push(ms);
@@ -170,6 +179,16 @@ pub fn run(
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    let mut refused_list = refused_out.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !refused_list.is_empty() {
+        refused_list.sort();
+        // Its shaders, not the key, so that a run's drop lines and the
+        // translator's refusals can be matched to them.
+        let shown: Vec<&str> = refused_list.iter().filter_map(|l| l.split_once(' ').map(|(_, s)| s)).collect();
+        println!("without a host pipeline: {}", shown.join(", "));
+        let text: String = refused_list.iter().map(|l| format!("{fingerprint} {l}\n")).collect();
+        let _ = std::fs::write(dir.join("warm-refused.txt"), text);
+    }
     if let Some(d) = deadline
         && times.len() + crashed < all.len()
     {
@@ -183,7 +202,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+/// `each` is told a pipeline's number, milliseconds, whether it has a host
+/// pipeline, and if not its shaders (`stage:hash`, joined by `+`).
+fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool, &str)) -> (usize, Option<String>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
@@ -224,7 +245,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
                 made += 1;
-                each(n, ms, there == "1");
+                each(n, ms, there == "1", words.next().unwrap_or(""));
             }
         }
         over.store(true, Ordering::Release);
@@ -252,7 +273,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            Some((ms, there, shaders)) => writeln!(out, "made {n} {ms:.2} {} {shaders}", u8::from(there)),
         };
         if told.and_then(|()| out.flush()).is_err() {
             // Whoever asked is gone.

@@ -98,6 +98,7 @@ and measuring starts at its first frame line plus `--warmup`.
 | `faces` | `VICTORY_FACE_KERNELS=1` | upstream PR #378, faces with their textures and full hair in close-ups. A picture fix: compare by eye. The first run translates the 25 face kernels again |
 | `fresh-first` / `recheck-shown` | `VICTORY_FRESH_FIRST=1` / `VICTORY_RECHECK_SHOWN=1` | docs/vram-textures.md: textures never uploaded go before looks again; textures the title shows elsewhere are looked at for good. Read the draw.rs line every 5 s |
 | `vram-fit` | both, plus `VICTORY_DLSS_MODE=performance` | docs/vram-textures.md. A smaller scene: compare VRAM and the picture, frame times only with a base run at `-Dlss performance` |
+| `isa-exact` | `VICTORY_ISA_EXACT=1` | docs/dropped-draws.md, after ReVIctory a892756 and 9c99926: float-to-integer conversions saturate in the translation, `s_min`/`s_max`/`s_lshlN_add` set SCC as the ISA does. A picture check (things culled that should show), not a speed one. It is part of the shader cache key: run `victory shaders` and `warm` with it set first, or the first run compiles in play |
 
 Every run also gets `VICTORY_BENCHMARK=1`, so every frame's time is logged. To add a preset, add one line to
 the `$presets` table at the top of `scripts\ab-test.ps1`.

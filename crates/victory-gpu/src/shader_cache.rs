@@ -136,6 +136,16 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // So is `VICTORY_ISA_EXACT=1` (conversions and SCC as the ISA has
+        // them, docs/dropped-draws.md), likewise only while it is on: the
+        // cache of a run without it stays the one it was.
+        if victory_shader::emit::isa_exact() {
+            tracing::info!(
+                "VICTORY_ISA_EXACT=1: float-to-integer conversions saturate in the translation, s_min/s_max and s_lshlN_add set SCC as the console does"
+            );
+            bytes.extend_from_slice(b"VICTORY_ISA_EXACT=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

@@ -4031,6 +4031,7 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
+            crate::pipeline::tally_drop(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             self.list_dropped_roots([x, y, z]);
             return;
@@ -5506,6 +5507,7 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::pipeline::tally_drop(self.pipeline as This);
             return false;
         }
         const DRAW: u32 = 0;
@@ -5519,6 +5521,9 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            // (Release: by pipeline only, which `note_drop` does too.)
+            #[cfg(not(feature = "diagnostics"))]
+            crate::pipeline::tally_drop(self.pipeline as This);
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256

@@ -253,9 +253,10 @@ pub fn use_translations(dir: PathBuf) {
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// the number before, and what came of it after: milliseconds, whether
+/// there is one, and if not, its shaders as `stage:hash` joined by `+`
+/// (`victory warm` names them; docs/dropped-draws.md).
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool, String)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -279,10 +280,17 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let parsed = parse(entry, &mut read);
+        let made = parsed.as_ref().and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref())).is_some();
+        let ms = began.elapsed().as_secs_f64() * 1e3;
+        let named = match (&parsed, made) {
+            (_, true) => String::new(),
+            (Some((shaders, _)), false) => {
+                shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect::<Vec<_>>().join("+")
+            }
+            (None, false) => "unreadable".to_owned(),
+        };
+        each(*n, Some((ms, made, named)));
     }
 }
 
