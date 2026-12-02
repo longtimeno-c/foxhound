@@ -933,6 +933,120 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// Whether the pass over textures picked by index takes the slots due that
+/// were not uploaded whole before the looks again at slots that were
+/// (`VICTORY_FRESH_FIRST=1`; off by default). The queue hands out the looks
+/// again first (`descriptor::host::Due::ordered`), and the pass stops at its
+/// time: in the first play session on an RTX 4070 (2026-12-02) 3,313 passes
+/// stopped at their time and none at their bytes, and of 56,000 slots taken
+/// in five seconds 30,000 were looks again that found the texture unchanged,
+/// while 2,500 textures were uploaded. With the switch the looks again go
+/// last within each pass, so a texture never shown gets the pass's time
+/// first. (Past 4,096 slots due the queue cuts the list before this sees
+/// it, looks again first: then the switch does nothing for that pass.)
+fn fresh_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRESH_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// Whether a texture picked by index whose pages the title also shows at
+/// other addresses (`crate::inplace::shown_elsewhere`) is looked at again
+/// every 400 frames for as long as its slot holds it, instead of no more
+/// after the fifth look again (`RECHECK_FRAMES`) (`VICTORY_RECHECK_SHOWN=1`;
+/// off by default). What the title writes through those other addresses is
+/// told of there alone, so the look is the only way such a change is found:
+/// in the first play session 9 of the 170 found changed were found at the
+/// fifth and last look, 576 frames after their upload, which says that
+/// more change later and are never found (their host copy stays as it was
+/// for the rest of the run). The look reads 48 KiB per slot every 400
+/// frames; a slot whose pages are not shown elsewhere leaves the queue as
+/// before.
+fn recheck_shown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SHOWN").is_some_and(|v| v == "1"))
+}
+
+/// Counters of [`fresh_first`] and [`recheck_shown`], since the start:
+/// passes whose order changed, slots moved ahead of looks again; last looks
+/// that kept a slot looking (its pages shown elsewhere), and looks past the
+/// last regular one that found the texture changed (uploaded again).
+pub(crate) static VRAM_SWITCHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`fresh_first`]'s order: the slots whose `known` is `None` (not a look
+/// again at a texture uploaded whole) before those whose `known` is
+/// `Some`, each group in the order it had. Returns how many slots moved
+/// ahead.
+fn fresh_ahead<T, K>(due: &mut Vec<T>, known: &mut Vec<Option<K>>) -> u64 {
+    if due.len() != known.len() || known.iter().all(Option::is_none) || known.iter().all(Option::is_some) {
+        return 0;
+    }
+    let mut moved = 0u64;
+    let mut fresh = Vec::with_capacity(due.len());
+    let mut again = Vec::new();
+    for (at, (slot, knew)) in due.drain(..).zip(known.drain(..)).enumerate() {
+        if knew.is_some() {
+            again.push((slot, knew));
+        } else {
+            moved += u64::from(at != fresh.len());
+            fresh.push((slot, knew));
+        }
+    }
+    for (slot, knew) in fresh.into_iter().chain(again) {
+        due.push(slot);
+        known.push(knew);
+    }
+    moved
+}
+
+#[cfg(test)]
+mod fresh_ahead_tests {
+    use super::fresh_ahead;
+
+    #[test]
+    fn fresh_slots_go_before_looks_again_in_their_order() {
+        let mut due = vec![1, 2, 3, 4, 5];
+        let mut known = vec![Some('a'), None, Some('b'), None, None];
+        assert_eq!(fresh_ahead(&mut due, &mut known), 3);
+        assert_eq!(due, [2, 4, 5, 1, 3]);
+        assert_eq!(known, [None, None, None, Some('a'), Some('b')]);
+    }
+
+    #[test]
+    fn nothing_moves_when_already_in_order_or_all_alike() {
+        let mut due = vec![1, 2, 3];
+        let mut known = vec![None, None, Some(())];
+        assert_eq!(fresh_ahead(&mut due, &mut known), 0);
+        assert_eq!(due, [1, 2, 3]);
+        let mut known = vec![Some(()); 3];
+        assert_eq!(fresh_ahead(&mut due, &mut known), 0);
+        let mut known: Vec<Option<()>> = vec![None; 3];
+        assert_eq!(fresh_ahead(&mut due, &mut known), 0);
+        assert_eq!(due, [1, 2, 3]);
+    }
+}
+
+/// One line every five seconds with [`VRAM_SWITCHES`], while either switch
+/// is on.
+fn vram_switches_line() {
+    if !fresh_first() && !recheck_shown() {
+        return;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 5000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let [passes, moved, kept, found] = VRAM_SWITCHES.each_ref().map(|c| c.load(Ordering::Relaxed));
+    tracing::info!(
+        "textures picked by index, since the start: {passes} passes took fresh slots first, {moved} slots moved ahead of looks \
+         again (VICTORY_FRESH_FIRST={}); {kept} last looks kept looking as the pages are shown elsewhere, {found} changes found by \
+         those later looks (VICTORY_RECHECK_SHOWN={})",
+        u8::from(fresh_first()),
+        u8::from(recheck_shown())
+    );
+}
+
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -3301,6 +3415,14 @@ impl State {
                 }
             });
         }
+        if fresh_first() && !baking && !required {
+            let moved = fresh_ahead(&mut due, &mut known);
+            if moved > 0 {
+                VRAM_SWITCHES[0].fetch_add(1, Ordering::Relaxed);
+                VRAM_SWITCHES[1].fetch_add(moved, Ordering::Relaxed);
+            }
+        }
+        vram_switches_line();
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
@@ -3454,9 +3576,27 @@ impl State {
                     outcome(slot_outcome::UNCHANGED);
                     tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                        // (`VICTORY_RECHECK_SHOWN=1`: on at the last wait,
+                        // for as long as its pages are shown elsewhere.)
+                        None if recheck_shown()
+                            && !crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize).is_empty() =>
+                        {
+                            VRAM_SWITCHES[2].fetch_add(1, Ordering::Relaxed);
+                            Told::Recheck(
+                                frame + RECHECK_FRAMES[RECHECK_FRAMES.len() - 1],
+                                (at, len),
+                                print,
+                                RECHECK_FRAMES.len() as u8,
+                                uploaded,
+                            )
+                        }
                         None => Told::Done(None),
                     });
                     continue;
+                }
+                // (A look past the regular ones counts `RECHECK_FRAMES.len()` looks.)
+                if recheck_shown() && usize::from(looks) >= RECHECK_FRAMES.len() {
+                    VRAM_SWITCHES[3].fetch_add(1, Ordering::Relaxed);
                 }
                 if recheck_soon() {
                     again_in = 1;
