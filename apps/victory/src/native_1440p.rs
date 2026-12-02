@@ -6,7 +6,10 @@
 //! a 1920x1080 scene scaled to 1440p), the image's SDR display mode, the
 //! scanout reservation, the temporal scene scale and the Settings viewport
 //! load are patched before it is mapped: the title then makes that output,
-//! and no 4K pass runs.
+//! and no 4K pass runs. With `VICTORY_LEGACY_UI_1440P=1` ([`legacy_ui`]) a
+//! 2560x1440 output keeps the stock SDR mode and Settings viewport load
+//! instead: the video settings keep the legacy 4K interface canvas and name
+//! a separate 1440p output.
 //!
 //! Ported from DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
 //! GPL-3.0-or-later), its native 1440p part only. Every field is checked
@@ -37,6 +40,37 @@ const STOCK_SCANOUT_RESERVATION: &str = "092b2fd9854a87744a1283c450072b33fcee871
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 const STOCK_UI_VIEWPORT_LOAD: &str = "977fec47bc1ce1900aa670cbd98438e24f179b3aa5fb248d5f553a1801e26fd1";
+/// The legacy interface canvas ([`legacy_ui`]).
+const LEGACY_UI_WIDTH: u32 = 3840;
+const LEGACY_UI_HEIGHT: u32 = 2160;
+/// The video settings' copy (a 32-byte store and `vzeroupper`), and the
+/// int3 padding the code that follows it goes into ([`prepare_legacy_ui`]).
+const SETTINGS_COPY: u32 = 0x01d7_0b98;
+const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+const SETTINGS_COPY_LEN: usize = 11;
+const SETTINGS_PADDING: u32 = 0x055f_f285;
+const SETTINGS_PADDING_LEN: usize = 59;
+
+/// Whether a 2560x1440 output keeps the title's legacy 3840x2160 interface
+/// canvas (`VICTORY_LEGACY_UI_1440P=1`; off: the SDR mode and the Settings
+/// viewport load are patched to 2560x1440, as before). Upstream
+/// readmet3xt-lab/foxhound#358 (Flyander, after Remorc-e's VIctory-NVIDIA
+/// PR #541): at 2560x1440 the interface was laid out for a 3840x2160 canvas,
+/// so the HUD was oversized and menus overlapped (upstream issue #137);
+/// confirmed in play on an RTX 5070 Ti, not here yet.
+///
+/// With it the stock SDR mode stays, the video settings' copy jumps to a few
+/// instructions in int3 padding that set the legacy interface flag, the
+/// 4K layout size and the 1440p output size, then jump back
+/// ([`prepare_legacy_ui`]); the interface pool holds two 4K surfaces beside
+/// the two output ones (about 64 MB more); the runner does not name a
+/// 2560x1440 display mode, and the frontend viewport fix
+/// (`victory_gpu::draw`, `native_frontend_viewport`) is left to the
+/// ultrawide output. Every place is checked against its stock bytes first,
+/// and the padding must be all int3. 3440x1440 is patched as before.
+pub(super) fn legacy_ui() -> bool {
+    std::env::var("VICTORY_LEGACY_UI_1440P").as_deref() == Ok("1")
+}
 
 /// The scene drawn for an output `width` tall `HEIGHT`: the full output, or
 /// 1920x1080 with `render_1080p`, and its temporal scale of the output.
@@ -52,10 +86,18 @@ fn scene_for(width: u32, render_1080p: bool) -> (u32, u32, f32) {
 /// output, or at 1920x1080 with `render_1080p`. `width` is `WIDTH` (2560) or
 /// `ULTRAWIDE_WIDTH` (3440). Returns the scene's size.
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, width: u32) -> Result<(u32, u32)> {
+    prepare_as(image, render_1080p, width, legacy_ui())
+}
+
+/// [`prepare`], with the legacy interface canvas at 2560x1440 or not ([`legacy_ui`]).
+fn prepare_as(image: &mut PreparedImage, render_1080p: bool, width: u32, legacy: bool) -> Result<(u32, u32)> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "1440p output is only known for the retail build {RETAIL_BUILD}"
     );
+    if legacy && width == WIDTH {
+        return prepare_with_legacy_ui(image, render_1080p, width);
+    }
 
     let mode = field::<16>(image, SDR_MODE)?;
     ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
@@ -99,6 +141,81 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, width: u32)
     let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
     viewport[4..].copy_from_slice(&displacement.to_le_bytes());
     Ok((render_width, render_height))
+}
+
+/// [`prepare`] at 2560x1440 with the legacy interface canvas ([`legacy_ui`]):
+/// every place checked first, then the interface pool (two output and two
+/// 4K surfaces), the temporal scale and the video settings' copy patched.
+fn prepare_with_legacy_ui(image: &mut PreparedImage, render_1080p: bool, width: u32) -> Result<(u32, u32)> {
+    ensure!(same(field::<16>(image, SDR_MODE)?, STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    ensure!(same(field::<5>(image, SCANOUT_RESERVATION)?, STOCK_SCANOUT_RESERVATION), "unexpected Series X UI pool");
+    ensure!(same(field::<8>(image, UI_VIEWPORT_LOAD)?, STOCK_UI_VIEWPORT_LOAD), "unexpected Settings viewport size load");
+    ensure!(
+        *field::<4>(image, TEMPORAL_SCALE)? == (2.0f32 / 3.0).to_le_bytes(),
+        "unexpected Series X temporal scene scale"
+    );
+    let surfaces = ui_surface_bytes(width, HEIGHT)? * 2 + ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2;
+    prepare_legacy_ui(image)?;
+    let pool_size = u32::try_from(surfaces.next_multiple_of(2 << 20))?;
+    field::<5>(image, SCANOUT_RESERVATION)?[1..].copy_from_slice(&pool_size.to_le_bytes());
+    let (render_width, render_height, render_scale) = scene_for(width, render_1080p);
+    *field::<4>(image, TEMPORAL_SCALE)? = render_scale.to_le_bytes();
+    Ok((render_width, render_height))
+}
+
+/// The bytes of one tiled RGBA8 interface surface, 64 KiB-aligned.
+fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
+    let texture = Texture::new(&TextureDesc {
+        dimension: Dimension::Tex2d,
+        width,
+        height,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_D_X,
+    })
+    .map_err(|error| anyhow::anyhow!("UI surface layout for {width}x{height}: {error:?}"))?;
+    Ok(texture.size.next_multiple_of(64 * 1024))
+}
+
+/// Keeps every reader of the interface on the same legacy canvas through the
+/// video settings' copies ([`legacy_ui`]): the copy jumps to code in int3
+/// padding that does the copy's store, sets the legacy interface flag, stores
+/// the 4K layout size and the 1440p output size, does the copy's
+/// `vzeroupper` and jumps back. `rax` is used as scratch. Adapted from
+/// Remorc-e's VIctory-NVIDIA PR #541 (GPL-3.0-or-later).
+fn prepare_legacy_ui(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        same(field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?, STOCK_SETTINGS_COPY),
+        "unexpected video settings copy"
+    );
+    let padding = field::<SETTINGS_PADDING_LEN>(image, SETTINGS_PADDING)?;
+    ensure!(padding.iter().all(|&byte| byte == 0xcc), "video settings padding is occupied");
+
+    let pair = |width: u32, height: u32| ((u64::from(height) << 32) | u64::from(width)).to_le_bytes();
+    let mut code = Vec::with_capacity(SETTINGS_PADDING_LEN);
+    code.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // The copy's store: vmovdqu [rsi+0x638], ymm0.
+    code.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 1]); // The legacy interface flag: mov byte [rsi+0x638], 1.
+    code.extend_from_slice(&[0x48, 0xb8]); // mov rax, the legacy layout size.
+    code.extend_from_slice(&pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
+    code.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax.
+    code.extend_from_slice(&[0x48, 0xb8]); // mov rax, the 1440p output size.
+    code.extend_from_slice(&pair(WIDTH, HEIGHT));
+    code.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax.
+    code.extend_from_slice(&[0xc5, 0xf8, 0x77]); // The copy's vzeroupper.
+    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_PADDING) + code.len() as i64 + 5);
+    code.push(0xe9);
+    code.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
+    ensure!(code.len() <= padding.len(), "video settings patch exceeds padding");
+    padding[..code.len()].copy_from_slice(&code);
+
+    let site = field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?;
+    let jump = i32::try_from(i64::from(SETTINGS_PADDING) - (i64::from(SETTINGS_COPY) + 5))?;
+    site.fill(0x90);
+    site[0] = 0xe9;
+    site[1..5].copy_from_slice(&jump.to_le_bytes());
+    Ok(())
 }
 
 /// The title's renderer selection: renderer 6 (the title's own temporal
@@ -192,7 +309,7 @@ mod tests {
             (ULTRAWIDE_WIDTH, false, (3440, 1440)),
         ] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
-            assert_eq!(prepare(&mut image, render_1080p, width).unwrap(), scene);
+            assert_eq!(prepare_as(&mut image, render_1080p, width, false).unwrap(), scene);
             let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
             assert_eq!(mode[..4], width.to_le_bytes());
             assert_eq!(mode[4..8], HEIGHT.to_le_bytes());
@@ -202,7 +319,59 @@ mod tests {
             let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
             assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
             // Patched once, the image is no longer the stock one: refused.
-            assert!(prepare(&mut image, render_1080p, width).is_err());
+            assert!(prepare_as(&mut image, render_1080p, width, false).is_err());
+        }
+    }
+
+    /// With the retail executable (as above) and the legacy interface canvas
+    /// ([`legacy_ui`]): at 2560x1440 the SDR mode and viewport load stay
+    /// stock and the settings copy jumps to the code in the padding and back;
+    /// at 3440x1440 it is patched as without it.
+    #[test]
+    fn patches_the_retail_image_for_the_legacy_ui() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        for (width, render_1080p, scene) in [
+            (WIDTH, false, (2560, 1440)),
+            (WIDTH, true, (1920, 1080)),
+            (ULTRAWIDE_WIDTH, false, (3440, 1440)),
+        ] {
+            let mut image = victory_loader::prepare(&bytes).unwrap();
+            assert_eq!(prepare_as(&mut image, render_1080p, width, true).unwrap(), scene);
+            let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
+            let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
+            assert_eq!((width as f32 * scale) as u32, scene.0);
+            let load = *field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap();
+            let site = *field::<SETTINGS_COPY_LEN>(&mut image, SETTINGS_COPY).unwrap();
+            if width == WIDTH {
+                assert!(same(&mode, STOCK_SDR_MODE));
+                assert!(same(&load, STOCK_UI_VIEWPORT_LOAD));
+                assert_eq!(&field::<5>(&mut image, SCANOUT_RESERVATION).unwrap()[1..], &0x05e0_0000u32.to_le_bytes());
+                assert_eq!(site[0], 0xe9);
+                let displacement = i32::from_le_bytes(site[1..5].try_into().unwrap());
+                assert_eq!((SETTINGS_COPY + 5).wrapping_add_signed(displacement), SETTINGS_PADDING);
+                let code = field::<SETTINGS_PADDING_LEN>(&mut image, SETTINGS_PADDING).unwrap();
+                let dimensions = |at: usize| {
+                    let width = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+                    let height = u32::from_le_bytes(code[at + 4..at + 8].try_into().unwrap());
+                    (width, height)
+                };
+                assert_eq!(code[14], 1); // The legacy interface flag.
+                assert_eq!(dimensions(17), (3840, 2160));
+                assert_eq!(dimensions(34), (2560, 1440));
+                let displacement = i32::from_le_bytes(code[53..57].try_into().unwrap());
+                assert_eq!((SETTINGS_PADDING + 57).wrapping_add_signed(displacement), SETTINGS_COPY + SETTINGS_COPY_LEN as u32);
+            } else {
+                assert_eq!(mode[..4], width.to_le_bytes());
+                assert_eq!(mode[4..8], HEIGHT.to_le_bytes());
+                let displacement = i32::from_le_bytes(load[4..].try_into().unwrap());
+                assert_eq!((UI_VIEWPORT_LOAD + 8).wrapping_add_signed(displacement), SDR_MODE);
+                assert!(same(&site, STOCK_SETTINGS_COPY));
+            }
+            // Patched once, the image is no longer the stock one: refused.
+            assert!(prepare_as(&mut image, render_1080p, width, true).is_err());
         }
     }
 
@@ -232,7 +401,7 @@ mod tests {
             for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
                 let mut image = victory_loader::prepare(&bytes).unwrap();
                 if native {
-                    prepare(&mut image, false, WIDTH).unwrap();
+                    prepare_as(&mut image, false, WIDTH, false).unwrap();
                 }
                 prepare_upscaler(&mut image, mode).unwrap();
                 assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);

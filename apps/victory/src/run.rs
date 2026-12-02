@@ -170,10 +170,16 @@ pub fn run(
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none() && !ultrawide, width)
             .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+        // With the legacy interface canvas at 2560x1440 (`VICTORY_LEGACY_UI_1440P=1`,
+        // `native_1440p::legacy_ui`) the title keeps its stock display mode for
+        // that canvas and names the 1440p output itself: no display mode is set.
+        let legacy_ui = native_1440p::legacy_ui() && !ultrawide;
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
-            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{width}x{}", native_1440p::HEIGHT));
+            if !legacy_ui {
+                std::env::set_var("VICTORY_DISPLAY_MODE", format!("{width}x{}", native_1440p::HEIGHT));
+            }
             std::env::set_var("VICTORY_OUTPUT_SIZE", format!("{width}x{}", native_1440p::HEIGHT));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
@@ -185,7 +191,13 @@ pub fn run(
                     native_1440p::HEIGHT,
                     mode.name()
                 );
-                let profile = if ultrawide { "ultrawide" } else { "1440p" };
+                let profile = if ultrawide {
+                    "ultrawide"
+                } else if legacy_ui {
+                    "1440p-legacy-ui"
+                } else {
+                    "1440p"
+                };
                 cfg.cache_subdir(&format!("images/native-{profile}-upscaler-{}-sdr", mode.name()))?
             }
             other => {
@@ -195,6 +207,10 @@ pub fn run(
                 println!("display        {width}x{} SDR, scene {w}x{h}", native_1440p::HEIGHT);
                 cfg.cache_subdir(if ultrawide {
                     "images/native-ultrawide-sdr"
+                } else if legacy_ui && render_1080p {
+                    "images/1080p-to-1440p-legacy-ui-sdr"
+                } else if legacy_ui {
+                    "images/native-1440p-legacy-ui-sdr"
                 } else if render_1080p {
                     "images/1080p-to-1440p-sdr"
                 } else {

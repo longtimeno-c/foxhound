@@ -499,6 +499,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
 | `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
 | `VICTORY_NATIVE_ULTRAWIDE` | off (launcher: Resolution 3440) | Series X renders and outputs 3440x1440 (image patched; same 1440p-tall profile, wider) |
+| `VICTORY_LEGACY_UI_1440P` | off | `1` with the 2560x1440 output: the title keeps its 3840x2160 interface canvas and names a separate 1440p output (code patched into the video settings' copy, stock bytes checked first), against the oversized HUD and overlapping menus. Ultrawide is patched as before. Upstream PR #358, not tested here yet ([docs/pr-candidates.md](docs/pr-candidates.md)) |
 | `VICTORY_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
 | `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
 | `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |

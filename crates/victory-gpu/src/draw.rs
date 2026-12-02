@@ -5093,10 +5093,17 @@ impl State {
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
     /// the projection lands on the output target. The scissor and target
     /// stay at the output size. From DexNom's fork
-    /// (`State::native_frontend_viewport`, GPL-3.0-or-later).
+    /// (`State::native_frontend_viewport`, GPL-3.0-or-later). With
+    /// `VICTORY_LEGACY_UI_1440P=1` (upstream PR #358, read by the runner's
+    /// `native_1440p::legacy_ui`) a 2560x1440 output keeps the legacy canvas
+    /// itself, and this is left to the ultrawide output
+    /// (`VICTORY_NATIVE_ULTRAWIDE=1`).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
+        let on = |name: &str| std::env::var(name).as_deref() == Ok("1");
+        if !*ENABLED.get_or_init(|| {
+            on("VICTORY_NATIVE_1440P") && (!on("VICTORY_LEGACY_UI_1440P") || on("VICTORY_NATIVE_ULTRAWIDE"))
+        })
             || self.depth != 0
         {
             return None;
