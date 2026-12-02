@@ -1153,3 +1153,21 @@ Target PC: RTX 4070 12 GB, Ryzen 7 5700X3D (Zen 3), 32 GB, 1440p 60 Hz.
 - ColorMeBoom, 0/0 (mode 100644 to 100755). File: `.githooks/pre-commit`.
 - Category: tooling. Fixes the asset-policy hook being skipped on Linux and macOS. Tested on CachyOS. No effect on Windows.
 - **Verdict: TAKE.**
+
+## PRs opened after #412 (checked 2026-12-02)
+
+Read with `gh pr view` and `gh pr diff`; nothing built or run. Upstream released 0.8.3 the same day and closed the
+PRs it took. Numbers missing from the list below are issues.
+
+| PR | Title (short) | Author | +/- | State | Verdict | Reason |
+|---|---|---|---|---|---|---|
+| #418 | Builder library calls skipped when `VICTORY_BVH_BUILDER` is off | wellisrite | +142/-0 | taken upstream (467bbf6) | **Test first** | Interposes `XboxBvhBuilder.dll`'s build, copy and rehydrate calls when ray-tracing builds are off (the default): crashes "Failed to allocate upload buffer" on a 12 GB card at scene load (issue #375). Relevant to this PC, but it changes the default path with no switch; port behind one and test a scene load |
+| #420 | Sony pads keep their host slots beside XInput controllers | Yoshi-233 | +60/-11 | taken upstream (5904800) | Skip | Matters only with a Sony pad on raw HID; take it if one is used |
+| #421 | Sony pad reader takes reports as long as Windows gives them | retroiffy | +109/-7 | taken upstream (4e8ddc3) | Skip | As #420 (Bluetooth DS4 report length) |
+| #422 | 3440x1440 without an upscaler: a 0.7 scene | retroiffy | +42/-19 | taken upstream (1d429a6) | Skip | Not this monitor; touches `native_1440p.rs` (a title patch, stock bytes checked) |
+| #425 | English and Simplified Chinese localization | H-Bole | +2328/-742 | open | Skip | Rewrites 725 lines of `Launcher.cs` and every user string into `locales/*.json`; adds `serde_json` as a build dependency and a `build.rs` that reads only `locales/` and writes `OUT_DIR`. Nothing unsafe found (no new network, process or DLL code; `get-d3d12.ps1` keeps its signature check), but no use here and it collides with the launcher work |
+| #433 | Host retirement in 64 lock-free shards (`VICTORY_LOCK_TRIM`) | Pototoooo | +427/-228 | open | Test first | Moves `retire`/`bury` out of `host.rs` into `host/retire.rs` with per-thread shards and a watermark. Perf claim on the submitting thread, no game numbers; large move of `host.rs`, so wait for upstream's review |
+| #434 | Write watch: 64-stripe `VirtualProtect` outside `GUARDS` (`VICTORY_GUARD_SHARDED`, off) | Pototoooo | +921/-123 | open | Test first (low priority) | Reworks the write watch's locking and the vectored exception handler path (epochs, arming bitmap). Opt-in, but the riskiest code in the layer; nothing unsafe beyond Win32 memory calls (an anonymous section in its tests). Wait for upstream |
+| #435 | Repeating DLSS/FSR failure and Streamline warnings rate-limited | Pototoooo | +120/-3 | open | Port later (small) | Log-only: 72,224 identical warning lines in a 97-minute session on a 12 GB card. Clear and small, but it does not apply to main (upstream's FSR path in `streamline.rs` is not on main); redo by hand if the log spam shows here |
+
+No security problems in any of them.
