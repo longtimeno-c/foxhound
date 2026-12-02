@@ -43,6 +43,13 @@ def placed_refusals(m):
     return sum(float(x) for x in m.groups()[1:6])
 
 
+def placed_safe(first, last):
+    """The sum of the VICTORY_PLACED_SAFE line's numbers first..last (1-based): refusals 1-7, waits 8-9."""
+    def value(m):
+        return sum(float(x) for x in re.findall(r"-?\d+\.\d+", m.group(1))[first - 1:last])
+    return value
+
+
 # The counters: (row label, pattern, value of a match, how runs' values are joined, lower is better).
 # Each line's value is averaged over the measured part of a run ("max": the largest, "min": the least).
 # `better` True: lower is better; False: higher is better; None: a counter to read, not to rank.
@@ -83,6 +90,8 @@ COUNTERS = [
      placed_refusals, "mean", None),
     ("placed reads: WC copies declared/frame", re.compile(NUM + r" copies into write-combined memory declared written"),
      first, "mean", None),
+    ("placed safe: refusals/frame", re.compile(r"VICTORY_PLACED_SAFE, per frame: (.*)"), placed_safe(1, 7), "mean", None),
+    ("placed safe: waits/frame", re.compile(r"VICTORY_PLACED_SAFE, per frame: (.*)"), placed_safe(8, 9), "mean", None),
     # docs/card-buffers.md
     ("small card copies (count)", re.compile(r"small title buffers on the card \(below \d+ KiB; "
                                              r"VICTORY_CARD_BUFFERS_MIN_KB=\w+\): (\d+) copies"), first, "max", None),

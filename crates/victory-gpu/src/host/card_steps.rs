@@ -121,6 +121,220 @@ fn placed_reads() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_READS"))
 }
 
+/// Whether the faults of copies at their place under flights that remain past
+/// [`placed_reads`]'s guards are closed (`VICTORY_PLACED_SAFE=1`; off by default, unmeasured).
+/// Most of them also exist without [`placed_reads`], in every submission the card's steps take
+/// or that is prepared with flights in the air; the switch makes them more common. See
+/// `docs/placed-reads.md`, "Faults left after the first guards".
+///
+/// What it does, each counted on its own frame-rate line ([`Safe`]):
+/// - A copy at its place into memory whose shaders' writes stay on the card
+///   (`VICTORY_WC_NO_BACK`) is declared written when its list is recorded, so title memory gets
+///   it at the landing in every submission, not only in those with moved fills
+///   ([`placed_kept`] is then not needed). Into card memory with no CPU's side (`VICTORY_WC_BAR`)
+///   a copy is not done at its place at all. The card's own copies ([`To::Copy`]) are declared
+///   the same way, or refused into such memory.
+/// - Every submission the card's steps take, moved fills or not, is refused ([`safe_guards`])
+///   when: a copy at its place takes its source on the CPU while flights write it; a taken step
+///   writes the source a copy at its place takes on the CPU; a step left on the CPU behind a
+///   copy at its place whose bytes title memory is left without reads them; another host copy
+///   of them is refreshed behind it.
+/// - A moved fill whose bytes come from a copy out of upload memory is refused if it would read
+///   a host copy that holds shaders' writes title memory lacks; one whose copy reads another
+///   host copy than the card's step that wrote its source is refused.
+/// - A copy at its place whose bytes title memory is left without is named, until its
+///   submission lands, to the check that makes a later submission wait when it reads those
+///   bytes through another host copy ([`copied_read`]); in its own submission a refresh of
+///   another host copy over them makes it wait too (`place::read_by`).
+pub(super) fn placed_safe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_SAFE"))
+}
+
+/// What [`placed_safe`] did since the last frame-rate line.
+#[derive(Clone, Copy)]
+pub(super) enum Safe {
+    /// Refused: a copy at its place takes its source on the CPU, which flights write
+    /// ([`source_taken_in_air`]), in a submission without moved fills.
+    SourceOnCpu,
+    /// Refused: a step done on the card writes the source a copy at its place takes on the CPU.
+    SourceTaken,
+    /// Refused: a step left on the CPU behind a copy at its place reads its destination, which
+    /// title memory does not hold yet.
+    ReadBehind,
+    /// Refused: another host copy of a copy at its place's destination refreshed behind it.
+    Elsewhere,
+    /// Refused: a moved fill would read a host copy holding shaders' writes title memory lacks,
+    /// while its copy at its place took title memory.
+    FillKept,
+    /// Refused: a copy at its place reads another host copy than a card's step wrote its
+    /// source into.
+    SourceOtherCopy,
+    /// Refused: a card's step copies into card memory with no CPU's side.
+    CopyMapped,
+    /// A submission prepared with flights in the air waited: another host copy of a copy at its
+    /// place's destination is refreshed in it (`place::read_by`).
+    RefreshWaited,
+    /// A later submission found such bytes read through another host copy ([`copied_read`]).
+    LeftRead,
+    /// A copy at its place not done there: card memory with no CPU's side.
+    NotPlaced,
+    /// Copies at their place into write-combined memory declared written at recording.
+    Declared,
+    /// Their bytes.
+    DeclaredBytes,
+    /// The card's copies into such memory declared written.
+    CardDeclared,
+    /// Of `VICTORY_PLACED_READS`'s refusals for a step reading a copy's destination, those where
+    /// every such step stands ahead of the copy (upstream #354 would let them through).
+    ReaderAheadOnly,
+}
+
+static SAFE: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+
+pub(super) fn safe_counted(what: Safe) {
+    safe_add(what, 1);
+}
+
+pub(super) fn safe_add(what: Safe, n: u64) {
+    SAFE[what as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The guards of [`placed_safe`] over a submission whose steps `chosen` ([`plan`]) are done on
+/// the card, moved fills or not; `written`: what flights may write. Counted.
+fn safe_guards(does: &[Does], written: &[(usize, usize)], chosen: &[(usize, u32)]) -> Result<(), &'static str> {
+    let mut taken = vec![false; does.len()];
+    for &(i, _) in chosen {
+        taken[i] = true;
+    }
+    if source_taken_in_air(does, written) {
+        safe_counted(Safe::SourceOnCpu);
+        return Err(PLACED_SOURCE_ON_CPU);
+    }
+    if source_written_on_card(does, written, &taken) {
+        safe_counted(Safe::SourceTaken);
+        return Err(SAFE_SOURCE_TAKEN);
+    }
+    if read_on_cpu_behind(does, written, &taken) {
+        safe_counted(Safe::ReadBehind);
+        return Err(SAFE_READ_BEHIND);
+    }
+    if refreshed_elsewhere_behind(does, written) {
+        safe_counted(Safe::Elsewhere);
+        return Err(PLACED_ELSEWHERE);
+    }
+    Ok(())
+}
+
+/// Why [`placed_safe`] refuses: a moved fill reads a host copy whose shaders' writes title memory
+/// lacks, while its copy at its place took title memory.
+const SAFE_FILL_KEPT: &str = "a moved fill reads shaders' writes its copy at its place did not take (VICTORY_PLACED_SAFE)";
+
+/// Why [`placed_safe`] refuses: a copy at its place reads another host copy than the card's step
+/// that writes its source.
+const SAFE_SOURCE_OTHER: &str = "a copy at its place reads another host copy than a step on the card wrote (VICTORY_PLACED_SAFE)";
+
+/// Why [`placed_safe`] refuses: the card's step would copy into card memory with no CPU's side.
+const SAFE_COPY_MAPPED: &str = "a step on the card copies into card memory with no CPU's side (VICTORY_PLACED_SAFE, VICTORY_WC_BAR)";
+
+/// With [`placed_safe`], for the card's copy `i` of `does` into host copy `to` at `[dst, dst +
+/// len)`: refused if `to` is card memory with no CPU's side (what it copies would never reach
+/// title memory: its write cannot be declared back), or if a copy at its place behind it reads
+/// those bytes out of another host copy (it would not see this copy, done in `to` in front of
+/// the lists). Into memory whose shaders' writes stay on the card (`VICTORY_WC_NO_BACK`) the
+/// write is declared back ([`Shadow::gpu_writes_back`]): with only `gpu_writes` it never
+/// reached title memory, and later fills on the CPU read what was there before.
+fn safe_copy_into(does: &[Does], i: usize, to: &Arc<Shadow>, dst: usize, len: usize) -> Result<(), &'static str> {
+    if to.keeps_writes() && to.mapped_only() {
+        safe_counted(Safe::CopyMapped);
+        return Err(SAFE_COPY_MAPPED);
+    }
+    let other = does[i + 1..].iter().any(|d| match *d {
+        Does::Placed { src, len: n, scratch: false, .. } if meet((src, src + n), (dst, dst + len)) => {
+            !crate::shadow::peek(src as u64, n as u64).is_some_and(|theirs| Arc::ptr_eq(&theirs, to))
+        }
+        _ => false,
+    });
+    if other {
+        safe_counted(Safe::SourceOtherCopy);
+        return Err(SAFE_SOURCE_OTHER);
+    }
+    Ok(())
+}
+
+/// Why [`safe_guards`] refuses: a step done on the card writes the source that a copy at its
+/// place takes on the CPU at submission.
+const SAFE_SOURCE_TAKEN: &str = "a step done on the card writes what a copy at its place takes on the CPU (VICTORY_PLACED_SAFE)";
+
+/// Whether a step of `does` done on the card (`taken`) writes the source of a copy at its place
+/// that takes it on the CPU at submission: out of upload memory, or into title memory as well
+/// (nothing in the air touches it: `free`). Title memory does not hold what the card's step
+/// writes until the landing, so ahead of the copy (the plan lets one through with
+/// [`placed_order`] or moved fills) the copy, or title memory under it, gets the bytes from
+/// before it. (Behind it [`plan`] refuses.)
+fn source_written_on_card(does: &[Does], written: &[(usize, usize)], taken: &[bool]) -> bool {
+    does.iter().any(|d| {
+        let Does::Placed { dst, src, len, scratch, .. } = *d else {
+            return false;
+        };
+        (scratch || !placed_in_air(written, dst, src, len))
+            && does.iter().zip(taken).any(|(w, &t)| t && reads_writes(w).is_some_and(|(_, w)| w.0 < w.1 && meet(w, (src, src + len))))
+    })
+}
+
+/// Why [`safe_guards`] refuses: a step on the CPU reads, behind it, what a copy at its place
+/// leaves to the landing.
+const SAFE_READ_BEHIND: &str = "a step on the CPU behind a copy at its place reads what it writes, under flights (VICTORY_PLACED_SAFE)";
+
+/// Whether a step left on the CPU (not `taken`) stands behind a copy at its place that flights
+/// keep out of title memory ([`placed_in_air`]) and reads its destination: a texture, expanded
+/// vertices, a buffer copy, a fill, or a copy at its place that takes its source on the CPU
+/// (out of upload memory, or into title memory when nothing in the air touches it). Title memory
+/// holds the bytes from before the copy until the landing; waited for, it held the copy's.
+/// A fill nothing in the air writes is not asked for, so the plan leaves it on the CPU when
+/// another step got the submission taken.
+///
+/// Steps ahead of the copy are not refused: on the CPU and on the card alike they read the bytes
+/// from before it, as in the list's order (upstream #354's point; [`placed_read_on_cpu`] keeps
+/// refusing them for moved fills, and [`Safe::ReaderAheadOnly`] counts what that costs).
+fn read_on_cpu_behind(does: &[Does], written: &[(usize, usize)], taken: &[bool]) -> bool {
+    does.iter().enumerate().any(|(p, d)| {
+        let Does::Placed { dst, src, len, .. } = *d else {
+            return false;
+        };
+        placed_in_air(written, dst, src, len) && reads_behind(&does[p + 1..], &taken[p + 1..], (dst, dst + len), written)
+    })
+}
+
+/// Whether a step of `does` not `taken` reads any of `range` on the CPU (`written`: what flights
+/// may write, for copies at their place).
+fn reads_behind(does: &[Does], taken: &[bool], range: (usize, usize), written: &[(usize, usize)]) -> bool {
+    does.iter().zip(taken).any(|(r, &t)| {
+        !t && match *r {
+            Does::Read { from, to, .. } => meet((from, to), range),
+            Does::Copy { src, len, .. } | Does::Fill { src, len, .. } => meet((src, src + len), range),
+            Does::Placed { dst, src, len, scratch, .. } => {
+                (scratch || !placed_in_air(written, dst, src, len)) && meet((src, src + len), range)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// For [`Safe::ReaderAheadOnly`]: whether no step behind any copy at its place in the air reads
+/// its destination (so every reader [`placed_read_on_cpu`] found stands ahead of it).
+fn readers_ahead_only(does: &[Does], written: &[(usize, usize)]) -> bool {
+    let none = vec![false; does.len()];
+    !does.iter().enumerate().any(|(p, d)| {
+        let Does::Placed { dst, src, len, .. } = *d else {
+            return false;
+        };
+        placed_in_air(written, dst, src, len)
+            && (reads_behind(&does[p + 1..], &none[p + 1..], (dst, dst + len), written)
+                || does[p + 1..].iter().any(|r| matches!(*r, Does::Placed { src: s, len: n, .. } if meet((s, s + n), (dst, dst + len)))))
+    })
+}
+
 /// Whether the list of steps done on the card is recorded on a thread of its own,
 /// `victory-card-rec` (`VICTORY_CARD_REC=1`; off: on the submitting thread, as before). Upstream
 /// readmet3xt-lab/foxhound#404 (leixner): card_steps 5.2 to 3.3 ms and the submitting thread 41.5
@@ -391,6 +605,9 @@ fn guarded(guard: Guard, n: u64) {
 fn placed_guards(does: &[Does], written: &[(usize, usize)]) -> Result<(), &'static str> {
     if placed_read_on_cpu(does, written) {
         guarded(Guard::Reader, 1);
+        if readers_ahead_only(does, written) {
+            safe_counted(Safe::ReaderAheadOnly);
+        }
         return Err(PLACED_READER);
     }
     if source_taken_in_air(does, written) {
@@ -594,6 +811,9 @@ pub(super) struct Writer {
     from: usize,
     to: usize,
     copy: bool,
+    /// A copy at its place whose bytes title memory is left without until it lands
+    /// (`place::left_in_air`, [`placed_safe`]).
+    left: bool,
 }
 
 /// What `items` of the line write.
@@ -608,6 +828,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         from,
                         to,
                         copy: false,
+                        left: false,
                     }));
                 }
                 for &i in &flight.order {
@@ -617,6 +838,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                             from: at,
                             to: at + rows.saturating_sub(1) * pitch + row,
                             copy: false,
+                            left: false,
                         });
                     }
                 }
@@ -627,6 +849,7 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                 from: *at,
                 to: *at + *bytes,
                 copy: false,
+                left: false,
             }),
             Late::Signal(..) => {}
         }
@@ -634,20 +857,35 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     out
 }
 
-/// The destinations of copies done here that have not landed.
+/// The destinations of copies done here that have not landed; with [`placed_safe`], also of
+/// copies at their place whose bytes title memory was left without (`place::left_in_air`).
 pub(super) fn copies(line: &Line) -> Vec<Writer> {
-    if stage() < 2 {
-        return Vec::new();
+    let mut out = Vec::new();
+    if stage() >= 2 {
+        let flying = line.line.iter().filter_map(|l| match l {
+            Late::Run(flight) => flight.own.as_ref(),
+            _ => None,
+        });
+        let landing = line.landing.iter().filter(|w| w.copy).map(|w| Writer {
+            shadow: w.shadow.clone(),
+            ..*w
+        });
+        out.extend(flying.flat_map(Taken::copied).chain(landing));
     }
-    let flying = line.line.iter().filter_map(|l| match l {
-        Late::Run(flight) => flight.own.as_ref(),
-        _ => None,
-    });
-    let landing = line.landing.iter().filter(|w| w.copy).map(|w| Writer {
-        shadow: w.shadow.clone(),
-        ..*w
-    });
-    flying.flat_map(Taken::copied).chain(landing).collect()
+    if placed_safe() {
+        let sent = line.line.iter().filter_map(|l| match l {
+            Late::Run(flight) => Some(flight.number),
+            _ => None,
+        });
+        out.extend(place::left_in_air(sent.max().unwrap_or(0)).into_iter().map(|(shadow, from, to)| Writer {
+            shadow: Some(shadow),
+            from,
+            to,
+            copy: true,
+            left: true,
+        }));
+    }
+    out
 }
 
 /// Whether `runs` refresh another host copy of a destination in `copies`,
@@ -1224,6 +1462,7 @@ impl Taken {
             from: *from,
             to: *to,
             copy: true,
+            left: false,
         })
     }
 
@@ -1266,6 +1505,13 @@ impl Host {
         };
         blocked_by(&written, runs, false)?;
         let taken = if copied_read(&copies, runs) {
+            // (Counted once a submission: the check is made again while one waits.)
+            if placed_safe() {
+                let left: Vec<Writer> = copies.iter().filter(|w| w.left).map(|w| Writer { shadow: w.shadow.clone(), ..*w }).collect();
+                if copied_read(&left, runs) {
+                    safe_counted(Safe::LeftRead);
+                }
+            }
             Err("a copy done on the card is read through another host copy")
         } else {
             self.take_steps(&written, runs, later)
@@ -1295,9 +1541,14 @@ impl Host {
         if chosen.is_empty() {
             return Ok(None);
         }
-        // Of each moved fill, the last copy its bytes were followed back through, if that
-        // one copies out of the source's host copy at its place.
-        let mut deepest: Vec<Option<(usize, usize)>> = Vec::new();
+        let safe = placed_safe();
+        if safe {
+            safe_guards(&does, written, &chosen)?;
+        }
+        // Of each moved fill, the last copy its bytes were followed back through: its source,
+        // bytes, and whether it copies out of upload memory (else out of the source's host copy
+        // at its place).
+        let mut deepest: Vec<Option<(usize, usize, bool)>> = Vec::new();
         // Copies at their place, not waited for, whose destinations keep shaders' writes on
         // the card: declared written by our list.
         let mut kept: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
@@ -1305,12 +1556,15 @@ impl Host {
             deepest = vec![None; does.len()];
             for m in &moved {
                 if let Some(&p) = m.links.last()
-                    && let Does::Placed { src, len, scratch: false, .. } = does[p]
+                    && let Does::Placed { src, len, scratch, .. } = does[p]
                 {
-                    deepest[m.fill] = Some((src, len));
+                    deepest[m.fill] = Some((src, len, scratch));
                 }
             }
-            kept = placed_kept(&does, &steps, runs, written)?;
+            // (With [`placed_safe`] they were declared when recorded.)
+            if !safe {
+                kept = placed_kept(&does, &steps, runs, written)?;
+            }
         }
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
@@ -1356,11 +1610,22 @@ impl Host {
             // A moved fill reads the host copy its copy at its place copies out of: another
             // one of the same bytes need not hold what that one does (shaders' writes through
             // the other are not told to it).
-            if let Some(Some((s, n))) = deepest.get(i)
+            if let Some(Some((s, n, false))) = deepest.get(i)
                 && !crate::shadow::peek(*s as u64, *n as u64).is_some_and(|theirs| Arc::ptr_eq(&theirs, &from))
             {
                 guarded(Guard::OtherCopy, 1);
                 return Err(PLACED_OTHER_COPY);
+            }
+            // (`VICTORY_PLACED_SAFE`.) Its copy took title memory into upload memory: the host
+            // copy must hold what title memory does. One whose shaders' writes stay on the card
+            // (`VICTORY_WC_NO_BACK`; a window, which `place` never copies out of) does not.
+            if safe
+                && let Some(Some((_, _, true))) = deepest.get(i)
+                && from.keeps_writes()
+                && from.written()
+            {
+                safe_counted(Safe::FillKept);
+                return Err(SAFE_FILL_KEPT);
             }
             let place = (Arc::as_ptr(&from) as usize, src, len, level);
             let number = match places.get(&place) {
@@ -1382,6 +1647,9 @@ impl Host {
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
+                    if safe {
+                        safe_copy_into(&does, i, &to, dst, len)?;
+                    }
                     if !mapped(dst, dst + len, &mut room) {
                         return Err("not all of what it writes is mapped");
                     }
@@ -1392,6 +1660,7 @@ impl Host {
                         from: dst,
                         to: dst + len,
                         copy: true,
+                        left: false,
                     });
                     held.retain(|&(s, l), _| !(s < dst + len && dst < s + l));
                     To::Copy(to, dst)
@@ -1451,7 +1720,14 @@ impl Host {
         let mut copied = Vec::new();
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
-                to.gpu_writes(&own.list, *dst as u64, op.len as u64);
+                // (`VICTORY_PLACED_SAFE`: also where shaders' writes stay on the card, see
+                // [`safe_copy_into`].)
+                if safe && to.keeps_writes() {
+                    to.gpu_writes_back(&own.list, *dst as u64, op.len as u64);
+                    safe_counted(Safe::CardDeclared);
+                } else {
+                    to.gpu_writes(&own.list, *dst as u64, op.len as u64);
+                }
                 copied.push((to.clone(), *dst, *dst + op.len));
             }
         }
@@ -1688,6 +1964,33 @@ pub(super) fn log(frames: f64) {
             g[4],
             g[5],
             g[6],
+        );
+    }
+    // (Only with the switch on.)
+    if placed_safe() {
+        let s: Vec<f64> = SAFE.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "VICTORY_PLACED_SAFE, per frame: submissions refused for {:.2} a copy's source taken on the CPU under \
+             flights, {:.2} a copy's source written on the card, {:.2} a step on the CPU reading behind a copy, {:.2} \
+             another host copy refreshed behind a copy, {:.2} a moved fill reading shaders' writes its copy did not \
+             take, {:.2} a copy reading another host copy than the card wrote, {:.2} a card copy into memory with no \
+             CPU's side; waited for {:.2} another host copy refreshed in the submission, {:.2} another host copy read \
+             while a copy is in the air; {:.2} copies not placed (no CPU's side); declared written: {:.2} copies at \
+             their place ({:.1} KB), {:.2} card copies; {:.2} of PLACED_READS's reader refusals with readers ahead only",
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            s[4],
+            s[5],
+            s[6],
+            s[7],
+            s[8],
+            s[9],
+            s[10],
+            s[11] / 1024.0,
+            s[12],
+            s[13],
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -2189,6 +2492,209 @@ mod tests {
         assert!(moved_any > 1000 && checked > 500, "{moved_any} {checked}");
     }
 
+    /// What one submission's steps leave wrong when it is not waited for, against the order of
+    /// its steps with every flight landed (the wait); `None` if the guards or the plan refuse it,
+    /// or nothing is done on the card (it waits). `reads`: [`placed_reads`]; `by_order`:
+    /// [`placed_order`]; `safe`: [`placed_safe`]'s [`safe_guards`].
+    ///
+    /// The model: one host copy for all bytes. Flights have written `air` on the card (bytes
+    /// `1000 + i`), not yet in title memory (bytes `i`). The CPU runs the steps it keeps in
+    /// order on title memory: a copy at its place there only if nothing in the air touches it
+    /// (`free`), its upload memory taking the source as it then is. The card runs its steps in
+    /// front of the lists, then each copy at its place, in order, out of upload memory or the
+    /// host copy. Checked: what every read on the CPU or the card finds, and what every copy at
+    /// its place writes.
+    fn faults(was: &[Does], air: &[(usize, usize)], reads: bool, by_order: bool, safe: bool) -> Option<Vec<&'static str>> {
+        const N: usize = 64;
+        let mut does = was.to_vec();
+        let moved = if reads { read_behind_placed(&mut does, air) } else { Vec::new() };
+        if !moved.is_empty() && placed_guards(&does, air).is_err() {
+            return None;
+        }
+        let chosen = plan(&does, 2, by_order || !moved.is_empty(), &mut None).ok()?;
+        if chosen.is_empty() || safe && safe_guards(&does, air, &chosen).is_err() {
+            return None;
+        }
+        let taken = |i: usize| chosen.iter().any(|c| c.0 == i);
+        // In the order, everything landed.
+        let landed: Vec<u32> = (0..N).map(|i| if touches(air, i, i + 1) { 1000 + i as u32 } else { i as u32 }).collect();
+        let mut memory = landed.clone();
+        let mut wanted = vec![Vec::new(); was.len()];
+        for (i, d) in was.iter().enumerate() {
+            match *d {
+                Does::Copy { dst, src, len, .. } => memory.copy_within(src..src + len, dst),
+                Does::Placed { dst, src, len, .. } => {
+                    memory.copy_within(src..src + len, dst);
+                    wanted[i] = memory[dst..dst + len].to_vec();
+                }
+                Does::Fill { src, len, .. } => wanted[i] = memory[src..src + len].to_vec(),
+                Does::Read { from, to, .. } => wanted[i] = memory[from..to].to_vec(),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        // The CPU, in order; its copies reach the host copy by the refreshes.
+        let mut title: Vec<u32> = (0..N as u32).collect();
+        let mut card = landed;
+        let mut upload = vec![None; does.len()];
+        for (i, d) in does.iter().enumerate().filter(|&(i, _)| !taken(i)) {
+            match *d {
+                Does::Copy { dst, src, len, .. } => {
+                    title.copy_within(src..src + len, dst);
+                    card[dst..dst + len].copy_from_slice(&title[dst..dst + len]);
+                }
+                Does::Fill { src, len, .. } if title[src..src + len] != wanted[i][..] => found.push("a fill on the CPU"),
+                Does::Read { from, to, .. } if title[from..to] != wanted[i][..] => found.push("a read on the CPU"),
+                Does::Placed { dst, src, len, scratch, .. } => {
+                    if scratch {
+                        upload[i] = Some(title[src..src + len].to_vec());
+                    }
+                    if !touches(air, src, src + len) && !touches(air, dst, dst + len) {
+                        title.copy_within(src..src + len, dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The card: its steps in front of the lists, level by level.
+        for level in 0..=chosen.iter().map(|c| c.1).max().unwrap_or(0) {
+            let before = card.clone();
+            for &(i, _) in chosen.iter().filter(|c| c.1 == level) {
+                match does[i] {
+                    Does::Fill { src, len, .. } if before[src..src + len] != wanted[i][..] => found.push("a fill on the card"),
+                    Does::Copy { dst, src, len, .. } => card[dst..dst + len].copy_from_slice(&before[src..src + len]),
+                    _ => {}
+                }
+            }
+        }
+        // Then the copies at their place, in the lists' order.
+        for (i, d) in does.iter().enumerate() {
+            if let Does::Placed { dst, src, len, .. } = *d {
+                let bytes = upload[i].clone().unwrap_or_else(|| card[src..src + len].to_vec());
+                card[dst..dst + len].copy_from_slice(&bytes);
+                if bytes != wanted[i] {
+                    found.push("what a copy at its place writes");
+                }
+            }
+        }
+        Some(found)
+    }
+
+    /// Random submissions of buffer copies, copies at their place (out of upload memory or not),
+    /// fills and reads, some of their bytes in the air. Without [`safe_guards`] some come out
+    /// wrong, with [`placed_reads`] and without it; with them none does, and most of what was
+    /// taken still is.
+    #[test]
+    fn the_safe_guards_leave_nothing_stale() {
+        let mut seed = 4242u32;
+        let mut random = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let mut found: std::collections::BTreeMap<(bool, bool, &str), u32> = Default::default();
+        let (mut taken, mut taken_safe) = ([0u32; 2], [0u32; 2]);
+        for round in 0..60_000 {
+            let raw: Vec<(usize, usize)> = (0..1 + random(2))
+                .map(|_| {
+                    let from = random(48) as usize;
+                    (from, from + 1 + random(12) as usize)
+                })
+                .collect();
+            let mut air = Vec::new();
+            join_ranges(&mut air, raw);
+            let was: Vec<Does> = (0..2 + random(6))
+                .map(|_| {
+                    let (at, len, other) = (random(48) as usize, 1 + random(8) as usize, random(48) as usize);
+                    let apart = |a: usize| if a < at + len && at < a + len { (at + len + 1) % 48 } else { a };
+                    let src = apart(other);
+                    match random(8) {
+                        0 => copy(at, src, len, touches(&air, src, src + len) || touches(&air, at, at + len)),
+                        1..=3 if !(src < at + len && at < src + len) => {
+                            Does::Placed { dst: at, src, len, scratch: random(2) == 0, shadow: 1 }
+                        }
+                        4 => Does::Read { from: at, to: at + len, asked: touches(&air, at, at + len) },
+                        _ => Does::Fill { src: at, len, asked: touches(&air, at, at + len), to: true },
+                    }
+                })
+                .collect();
+            // Left out: a buffer copy on the CPU behind a copy at its place over its source or
+            // destination, which the refresh puts ahead of it on the card whatever is in the air
+            // (not this model's question; such a copy is itself done at its place where it can).
+            let cpu_over_source = was.iter().enumerate().any(|(p, d)| {
+                matches!(*d, Does::Placed { dst: to, src, len, .. }
+                    if was[p + 1..].iter().any(|c| matches!(*c, Does::Copy { dst, len: n, .. }
+                        if meet((dst, dst + n), (src, src + len)) || meet((dst, dst + n), (to, to + len)))))
+            });
+            if cpu_over_source {
+                continue;
+            }
+            let reads = round % 2 == 0;
+            let by_order = round % 4 == 1;
+            if let Some(f) = faults(&was, &air, reads, by_order, false) {
+                taken[usize::from(reads)] += 1;
+                for what in f {
+                    *found.entry((reads, false, what)).or_default() += 1;
+                }
+            }
+            if let Some(f) = faults(&was, &air, reads, by_order, true) {
+                taken_safe[usize::from(reads)] += 1;
+                assert!(f.is_empty(), "{f:?}: {was:?} with {air:?}, reads {reads}, by order {by_order}");
+            }
+        }
+        // (`--nocapture`: the counts docs/placed-reads.md gives.)
+        eprintln!("faults without the guards (reads, _, what): {found:?}; taken without them {taken:?}, with them {taken_safe:?}");
+        let of = |reads: bool, what: &str| found.get(&(reads, false, what)).copied().unwrap_or(0);
+        assert!(of(true, "what a copy at its place writes") > 0, "{found:?}");
+        assert!(of(true, "a fill on the CPU") + of(true, "a read on the CPU") > 0, "{found:?}");
+        assert!(of(false, "a fill on the CPU") + of(false, "a read on the CPU") > 0, "{found:?}");
+        assert!(of(false, "what a copy at its place writes") > 0, "{found:?}");
+        for r in 0..2 {
+            assert!(taken_safe[r] * 2 > taken[r], "{taken_safe:?} of {taken:?}");
+        }
+    }
+
+    /// The faults [`the_safe_guards_leave_nothing_stale`] finds, each in its smallest form.
+    #[test]
+    fn each_safe_guard_closes_its_fault() {
+        let air = [(40, 48)];
+        let scratch = |dst, src| Does::Placed { dst, src, len: 8, scratch: true, shadow: 1 };
+        let other = fill(56, 4, true);
+        // A copy out of upload memory, its source in the air, taken because of another fill.
+        let does = [scratch(0, 40), other];
+        let chosen = plan(&does, 2, false, &mut None).unwrap();
+        assert_eq!(chosen, [(1, 0)]);
+        assert_eq!(faults(&does, &air, false, false, false), Some(vec!["what a copy at its place writes"]));
+        assert_eq!(safe_guards(&does, &air, &chosen), Err(PLACED_SOURCE_ON_CPU));
+        // A fill nothing in the air writes, behind a copy whose source flights write: left on
+        // the CPU, where title memory does not hold the copy.
+        let does = [at_place(0, 40, 8), fill(0, 4, false), other];
+        let chosen = plan(&does, 2, false, &mut None).unwrap();
+        assert_eq!(faults(&does, &air, false, false, false), Some(vec!["a fill on the CPU"]));
+        assert_eq!(safe_guards(&does, &air, &chosen), Err(SAFE_READ_BEHIND));
+        // Ahead of the copy it reads the bytes from before it: right, and let through.
+        let does = [fill(0, 4, false), at_place(0, 40, 8), other];
+        assert_eq!(faults(&does, &air, false, false, true), Some(vec![]));
+        assert!(readers_ahead_only(&does, &air));
+        // A copy on the card ahead of a copy at its place out of upload memory writes its source.
+        let does = [copy(16, 40, 8, true), scratch(0, 16)];
+        let chosen = plan(&does, 2, true, &mut None).unwrap();
+        assert_eq!(faults(&does, &air, false, true, false), Some(vec!["what a copy at its place writes"]));
+        assert_eq!(safe_guards(&does, &air, &chosen), Err(SAFE_SOURCE_TAKEN));
+        // Out of the host copy, the copy is right; title memory under it, which a fill behind
+        // it reads, is not.
+        let does = [copy(16, 40, 8, true), at_place(0, 16, 8)];
+        assert_eq!(faults(&does, &air, false, true, false), Some(vec![]));
+        let does = [copy(16, 40, 8, true), at_place(0, 16, 8), fill(0, 4, false)];
+        assert_eq!(faults(&does, &air, false, true, false), Some(vec!["a fill on the CPU"]));
+        assert_eq!(faults(&does, &air, false, true, true), None);
+        // A copy at its place out of upload memory behind one whose bytes title memory is left
+        // without, reading them.
+        let does = [at_place(16, 40, 8), scratch(0, 16), other];
+        let chosen = plan(&does, 2, false, &mut None).unwrap();
+        assert_eq!(faults(&does, &air, false, false, false), Some(vec!["what a copy at its place writes"]));
+        assert_eq!(safe_guards(&does, &air, &chosen), Err(SAFE_READ_BEHIND));
+    }
+
     #[test]
     fn steps_in_the_way_are_refused() {
         let taken = copy(1000, 5000, 100, true);
@@ -2222,7 +2728,7 @@ mod tests {
     /// before it lands.
     #[test]
     fn what_no_host_copy_holds_is_refused() {
-        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
+        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false, left: false }];
         assert!(holder(&writers, 104, 120).is_err());
     }
 

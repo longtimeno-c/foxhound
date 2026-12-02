@@ -59,6 +59,8 @@ $presets = [ordered]@{
     # docs/placed-reads.md: fills that read a copy's destination done on the card (run 8 times or more: the
     # picture fault showed in 2 runs of 4)
     'placed-reads'  = @{ VICTORY_PLACED_READS = '1' }
+    # docs/placed-reads.md: the same with the faults left after its first guards closed (VICTORY_PLACED_SAFE; 8+ runs, skin and dark water)
+    'placed-reads-safe' = @{ VICTORY_PLACED_READS = '1'; VICTORY_PLACED_SAFE = '1' }
     # docs/leila-ports.md (leila): small placed copies taken as the title's own under flights (Leila 0010; run 8+ times, watch skin and dark water)
     'placed-title'  = @{ VICTORY_PLACED_TITLE = '1' }
     # docs/leila-ports.md: the write watch's clean check a word of 64 blocks at a time (Leila 0029)

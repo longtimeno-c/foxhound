@@ -86,6 +86,7 @@ and measuring starts at its first frame line plus `--warmup`.
 | `base` | none | today's settings, the one to compare with |
 | `prep-split` | `VICTORY_PREP_SPLIT=1` | docs/split-preparing-thread.md |
 | `placed-reads` | `VICTORY_PLACED_READS=1` | docs/placed-reads.md. Look for noise on skin and water too |
+| `placed-reads-safe` | `VICTORY_PLACED_READS=1`, `VICTORY_PLACED_SAFE=1` | docs/placed-reads.md, "Faults left after the first guards" and "Game test plan": the remaining stale-read faults closed (most also exist without `PLACED_READS`). Run `base,placed-reads-safe` 8 or more times each, watch skin and dark water, and read the "placed safe" rows: refusals near zero keep the cutscene gain |
 | `placed-title` | `VICTORY_PLACED_TITLE=1` | docs/leila-ports.md, after Leila 0010: small placed copies under flights' declared writes taken as the title's own, so CPU readers don't wait for flights. Read the submitting thread's time and the "title memory read" waits. Run 8 or more times each and look for the skin and dark-water noise of `VICTORY_PLACED_READS`; also try it with `VICTORY_FILL_TITLE=1` (`-Custom`) |
 | `clean-words` | `VICTORY_CLEAN_WORDS=1` | docs/leila-ports.md, after Leila 0029: the write watch's clean check reads 64 blocks a word. The same answer (a randomized test proves it); only the guards' lock hold shrinks. Expect well under 1 ms; read the diagnostics build's guards-lock numbers |
 | `sweep-15s` | `VICTORY_SWEEP_EVERY_MS=15000` | docs/leila-ports.md, after Leila 0007: the settle-everything sweep behind flights every 15 s while neither PC nor card memory is pressed (1.5 s while it is). Compare the p99, the count over 50 ms and the "a slow sweep" line, not the median; the gain is in the first 10-20 minutes |
@@ -146,6 +147,7 @@ is a counter to read, not to rank.
 | VRAM in use (mean, peak); VRAM budget | The card's memory. Close to the budget means textures can start to wait |
 | shared memory, process commit, commit left | PC memory. "Commit left" near zero means a crash is near (page file, CLAUDE.md step 4) |
 | placed reads rows | `VICTORY_PLACED_READS` counters (docs/placed-reads.md, "Reading the counters") |
+| placed safe rows | `VICTORY_PLACED_SAFE`: submissions refused by its guards and waits for another host copy, per frame (docs/placed-reads.md, "Reading the counters") |
 | small card copies; card sides taken+recorded; MB sent up | `VICTORY_CARD_BUFFERS_MIN_KB` counters (docs/card-buffers.md, "Counters") |
 | run-to-run spread of median, % | How much one variant's runs differed from each other. If it's bigger than the difference between variants, run more |
 

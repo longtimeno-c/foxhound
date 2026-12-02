@@ -56,6 +56,7 @@ PRELUDES = rust_format("host.rs", "the lists' preludes per frame: {")
 SENDER = rust_format("host.rs", "the thread that sends prepared submissions, per frame (VICTORY_SUBMIT_SPLIT): {")
 CARD_STEPS = rust_format("host/card_steps.rs", "steps done on the card instead of waiting")
 GUARDS = rust_format("host/card_steps.rs", "VICTORY_PLACED_READS guards, per frame")
+SAFE = rust_format("host/card_steps.rs", "VICTORY_PLACED_SAFE, per frame")
 CARD_SMALL = rust_format("card_small.rs", "small title buffers on the card (below {}")
 CARD_COPIES = rust_format("host.rs", "host copies in the card's memory: {}")
 
@@ -84,6 +85,9 @@ def run_log(variant, run, frame_ms, submitting_ms, vram_mib, colour=False, heade
                                                                   "0.05", "0.30"), colour))
         out.append(line(s, "victory_gpu::host::card_steps", fill(GUARDS, "0.01", "0.10", "0.20", "0.00", "0.00",
                                                                   "0.00", "0.50"), colour))
+        out.append(line(s, "victory_gpu::host::card_steps", fill(SAFE, "0.01", "0.02", "0.03", "0.00", "0.00", "0.00",
+                                                                  "0.00", "0.10", "0.05", "0.00", "0.40", "1.5", "0.00",
+                                                                  "0.20"), colour))
         out.append(line(s, "victory_gpu::benchmark", "video memory sample frame=%d local_budget_mib=11000 "
                         "local_use_mib=%d shared_budget_mib=16000 shared_use_mib=300 game_textures_mib=4000" % (
                             s * 30, vram_mib if s >= 10 else 1), colour))
@@ -124,6 +128,8 @@ class AbSummaryTest(unittest.TestCase):
         for label, *_ in ab.COUNTERS:
             self.assertTrue(run.values[label], "no line matched: " + label)
         self.assertAlmostEqual(run.values["placed reads: guard refusals/frame"][0], 0.30)
+        self.assertAlmostEqual(run.values["placed safe: refusals/frame"][0], 0.06)
+        self.assertAlmostEqual(run.values["placed safe: waits/frame"][0], 0.15)
         self.assertEqual(run.values["small card copies (count)"][0], 3900)
         self.assertEqual(run.values["sending thread worked, ms/frame"][0], 6.5)
         self.assertEqual(run.values["on the GPU (frame line), ms/frame"][0], 40.0)

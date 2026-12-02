@@ -120,6 +120,9 @@ impl Placed {
     /// so that a flight ahead of it does not find the bytes from before the
     /// copy to differ from it and put them back).
     pub(super) fn prepare(&self, free: bool, titles: bool) -> Option<Vec<u8>> {
+        if !free && !titles && super::card_steps::placed_safe() {
+            left(&self.shadow, self.dst, self.len);
+        }
         if !free && !titles && self.from.is_none() {
             return None;
         }
@@ -192,9 +195,59 @@ pub(super) enum Waits {
     Yes,
 }
 
+/// Copies at their place whose bytes title memory was left without until their submission lands
+/// (`VICTORY_PLACED_SAFE`): the destination's host copy, the destination, its end, and the
+/// submission ([`STARTED`]'s number while it was prepared).
+type Left = (std::sync::Arc<Shadow>, usize, usize, u64);
+
+static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
+
+/// With `VICTORY_PLACED_SAFE`: the submission being prepared leaves title memory at `[dst, dst +
+/// len)` to its landing ([`Placed::prepare`], not `free`). Until it has landed, another host copy
+/// of those bytes takes them from title memory without the copy (a buffer nested in a heap, a
+/// second view): [`left_in_air`] names them to [`super::card_steps::copies`], whose readers wait.
+fn left(shadow: &std::sync::Arc<Shadow>, dst: usize, len: usize) {
+    let number = STARTED.load(Ordering::Acquire);
+    let mut all = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    still_in_air(&mut all, FINISHED.load(Ordering::Acquire));
+    all.push((shadow.clone(), dst, dst + len, number));
+}
+
+/// Of `all`, those whose submission has not landed by `finished` (each was prepared as the
+/// submission of its number: [`FINISHED`] at or past it has merged what the card copied).
+fn still_in_air<T>(all: &mut Vec<(T, usize, usize, u64)>, finished: u64) {
+    all.retain(|l| l.3 > finished);
+}
+
+/// The highest submission number seen in the line of flights ([`left_in_air`]).
+static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The copies at their place, of submissions in the air, whose bytes title memory was left
+/// without ([`left`]): host copy, destination, end. `sent`: the highest submission number in the
+/// line of flights now. Only those of submissions seen in the line are named: one prepared but
+/// not yet sent (by the thread that sends, `VICTORY_SUBMIT_SPLIT`) has nothing on the card to
+/// land, and a wait for it ([`super::relay_wait`]) could stand until the sender comes to it.
+pub(super) fn left_in_air(sent: u64) -> Vec<(std::sync::Arc<Shadow>, usize, usize)> {
+    let sent = SENT.fetch_max(sent, Ordering::AcqRel).max(sent);
+    let mut all = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() {
+        return Vec::new();
+    }
+    still_in_air(&mut all, FINISHED.load(Ordering::Acquire));
+    all.iter().filter(|l| l.3 <= sent).map(|l| (l.0.clone(), l.1, l.2)).collect()
+}
+
 /// Whether a step of `runs` reads one of `ranges` on the CPU.
+///
+/// With `VICTORY_PLACED_SAFE`, also a refresh of a host copy other than the destination's of a
+/// copy at its place there: it takes title memory, which does not hold the copy until the
+/// landing (a buffer nested in the title's heap, read through a view of the whole heap).
 pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
     join_ranges(&mut ranges, []);
+    if super::card_steps::placed_safe() && refreshed_elsewhere(runs, &ranges) {
+        super::card_steps::safe_counted(super::card_steps::Safe::RefreshWaited);
+        return true;
+    }
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
             &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
@@ -205,6 +258,29 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
             &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
             Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
             Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
+            _ => false,
+        })
+    })
+}
+
+/// Whether `runs` refresh, over `ranges` (destinations of copies at their place), a host copy
+/// that is none of those copies' own.
+fn refreshed_elsewhere(runs: &[&HostList], ranges: &[(usize, usize)]) -> bool {
+    let mut own: Vec<usize> = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Placed(p) = step
+                && touches(ranges, p.dst, p.dst + p.len)
+            {
+                own.push(std::sync::Arc::as_ptr(&p.shadow) as usize);
+            }
+        }
+    }
+    runs.iter().any(|list| {
+        list.deferred().copies.iter().any(|step| match step {
+            Step::Refresh(shadow, at, len) => {
+                touches(ranges, *at, *at + *len) && !own.contains(&(std::sync::Arc::as_ptr(shadow) as usize))
+            }
             _ => false,
         })
     })
@@ -288,6 +364,14 @@ impl HostList {
         let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
             return false;
         };
+        // (`VICTORY_PLACED_SAFE`.) Card memory with no CPU's side (`VICTORY_WC_BAR`): title memory
+        // could never be given what the card copies there while flights are in the air; done at
+        // submission instead, as before copies at their place.
+        let safe = super::card_steps::placed_safe();
+        if safe && to.mapped_only() {
+            super::card_steps::safe_counted(super::card_steps::Safe::NotPlaced);
+            return false;
+        }
         let own = shaders_own(src, len);
         let scratch = match &own {
             Some(_) => None,
@@ -330,7 +414,20 @@ impl HostList {
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        to.gpu_writes(self, dst as u64, len as u64);
+        // With `VICTORY_PLACED_SAFE`, also where shaders' writes stay on the card
+        // (`VICTORY_WC_NO_BACK`, `Shadow::keeps_writes`): a copy is not a shader's result the
+        // title never reads. Declared nothing, title memory had the copy only when nothing in the
+        // air wrote its source or destination at submission (`Placed::prepare`, `free`); else
+        // never, and later fills on the CPU read the old bytes, and a refresh of a page beside
+        // them put those back over the card's. Declared, the landing compares and merges the
+        // copied bytes, readers in the air wait for them, and no refresh writes over them.
+        if safe && to.keeps_writes() {
+            to.gpu_writes_back(self, dst as u64, len as u64);
+            super::card_steps::safe_counted(super::card_steps::Safe::Declared);
+            super::card_steps::safe_add(super::card_steps::Safe::DeclaredBytes, len as u64);
+        } else {
+            to.gpu_writes(self, dst as u64, len as u64);
+        }
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,
@@ -377,6 +474,18 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    /// Copies at their place left to the landing are named until their submission has landed.
+    #[test]
+    fn left_copies_go_when_their_submission_lands() {
+        let mut all = vec![((), 0x1000, 0x1100, 7u64), ((), 0x2000, 0x2100, 9)];
+        super::still_in_air(&mut all, 6);
+        assert_eq!(all.len(), 2);
+        super::still_in_air(&mut all, 7);
+        assert_eq!(all, [((), 0x2000, 0x2100, 9)]);
+        super::still_in_air(&mut all, 12);
+        assert!(all.is_empty());
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.
