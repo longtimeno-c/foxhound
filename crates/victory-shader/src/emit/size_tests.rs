@@ -14,7 +14,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// Lowers a wave32 compute program of one thread with the table of views at
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
-fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+pub(super) fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -84,7 +84,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
 }
 
 /// The table at s[2:3], its raw UAV's descriptor in s[20:23].
-const TABLE: &[u32] = &[
+pub(super) const TABLE: &[u32] = &[
     0xBE82_0300, // s_mov_b32 s2, s0
     0xBE83_0380, // s_mov_b32 s3, 0
     0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 64
@@ -92,7 +92,7 @@ const TABLE: &[u32] = &[
 ];
 
 /// Stores s4 and s5 at bytes 0 and 4 of the UAV.
-const STORE: &[u32] = &[
+pub(super) const STORE: &[u32] = &[
     0x7E08_0204, // v_mov_b32 v4, s4
     0x7E0A_0205, // v_mov_b32 v5, s5
     0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
@@ -104,7 +104,7 @@ const STORE: &[u32] = &[
 
 /// `GetDimensions` of a texture as the console compiler expands it, from
 /// the descriptor in s[8:15]: width in s4, height in s5, base level in s6.
-const SIZES: &[u32] = &[
+pub(super) const SIZES: &[u32] = &[
     0x9004_9E09, // s_lshr_b32 s4, s9, 30
     0x8F05_820A, // s_lshl_b32 s5, s10, 2
     0x8804_0504, // s_or_b32 s4, s4, s5
@@ -121,7 +121,7 @@ const SIZES: &[u32] = &[
 ];
 
 /// s_load_dwordx8 s[8:15], s[6:7], s12: entry 1 of the view heap.
-const FROM_HEAP: &[u32] = &[
+pub(super) const FROM_HEAP: &[u32] = &[
     0xBE86_0301, // s_mov_b32 s6, s1
     0xBE87_0380, // s_mov_b32 s7, 0
     0xBE8C_03A0, // s_mov_b32 s12, 32

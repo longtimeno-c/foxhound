@@ -81,6 +81,9 @@
 //!   It binds nothing.
 
 mod bitcode;
+mod console_ranges;
+#[cfg(all(test, windows))]
+mod console_ranges_tests;
 mod container;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
@@ -119,6 +122,9 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use console_ranges::{hdr_clamp, null_view_size};
+#[cfg(test)]
+pub(crate) use console_ranges::with_console_ranges;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, with_face_lds};
 pub use rect::rect_list_gs;

@@ -118,6 +118,10 @@ fn build() -> [u8; 32] {
             // the other way.
             "VICTORY_LOOPS_WAVE",
             "VICTORY_LDS_FIRST_INIT",
+            // The console's ranges (after Leila 0011 and 0013,
+            // victory-shader's `console_ranges`).
+            "VICTORY_NULL_VIEW_SIZE",
+            "VICTORY_HDR_CLAMP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

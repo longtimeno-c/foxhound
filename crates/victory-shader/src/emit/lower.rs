@@ -7403,7 +7403,18 @@ impl<'a> Lower<'a> {
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+                // `VICTORY_NULL_VIEW_SIZE=1` (after Leila 0011): a null view's
+                // counts are taken as at least 1 (integer max, DXIL opcode 39), so
+                // its fields read as the console's empty descriptor's, not 0 - 1.
+                let floor = super::null_view_size();
+                let less = |l: &mut Self, x: V| {
+                    let x = if floor && x != one {
+                        l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[x, one])
+                    } else {
+                        x
+                    };
+                    l.s.m.bin(c, Bin::Sub, x, one)
+                };
                 let (w, height, depth, levels) = (
                     less(self, w),
                     less(self, height),
@@ -13047,6 +13058,25 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// A colour a pixel program writes, held to [-65024, 65024] with
+    /// `VICTORY_HDR_CLAMP=1` (`super::hdr_clamp`, after Leila 0011 and 0013); a
+    /// NaN is written as it is. The view's format is not known to the
+    /// translation, so every float colour output is held, a 32-bit float
+    /// target's too.
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !super::hdr_clamp() {
+            return f;
+        }
+        let c = self.cur;
+        let min = self.s.m.f32((-super::console_ranges::HDR_MAX).to_bits());
+        let max = self.s.m.f32(super::console_ranges::HDR_MAX.to_bits());
+        // (DXIL's FMax, 35, and FMin, 36.)
+        let lo = self.binary(35, f, min);
+        let hi = self.binary(36, lo, max);
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, f, hi)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -13232,6 +13262,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // A colour a pixel program writes (`clamp_hdr`).
+        let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -13250,13 +13282,16 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
+                9 if half.is_some() => {
+                    let f = self.as_float(x);
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
+                }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", f)
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
                 }
                 _ => (".i32", x),
             };
