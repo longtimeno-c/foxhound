@@ -129,6 +129,12 @@ $presets = [ordered]@{
     'submit-merge'  = @{ VICTORY_TITLE_SUBMIT_MERGE = '1' }
     # docs/revictory-ports.md (submit): the lists folded on the helpers while the submitting thread waits (ReVIctory 193c2f3)
     'plan-ahead'    = @{ VICTORY_PLAN_AHEAD = '1' }
+    # docs/revictory-ports.md (io): the title's physical pages in 64 MB sections (ReVIctory PR #3)
+    'sections-64'   = @{ VICTORY_SECTION_MB = '64' }
+    # docs/revictory-ports.md (io): DirectStorage oldest batch first, one wake per read (ReVIctory f49e421)
+    'ds-order'      = @{ VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_WAKE = 'one' }
+    # docs/revictory-ports.md (io): BCPack unpacked 16 lanes at a time with AVX2 (ReVIctory 89a8e2b)
+    'bcpack-simd'   = @{ VICTORY_BCPACK_SIMD = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

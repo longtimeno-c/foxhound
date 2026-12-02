@@ -189,3 +189,78 @@ submitting thread's time ("preparing per frame, the submitting thread") and the 
 a frame, and look at compute-driven effects (particles, water, skin) for flicker. With `plan-ahead`, expect 1-3
 ms less on the submitting thread in heavy scenes; most of it is the refresh walk, which was 1.6 ms in
 ReVIctory's profile.
+
+## Title memory, streaming and the launcher (io)
+
+Four ports from ReVIctory's non-GPU side. None changes what is drawn. The first three are about loads and
+scene cuts, not the steady frame: the second session of 2026-12-02 had a 3.7 s frame while the world loaded
+and a 1.07 s one before it, and the first session a 4.1 s one. The logs don't say where those went (no
+DirectStorage summary is logged at info, and the commit books were off), so these are candidates, not proven
+fixes. The game in those sessions read its files from `G:`.
+
+| Switch | Preset | After | What it does |
+|---|---|---|---|
+| `VICTORY_SECTION_MB=<MB>` (0 or unset: off) | `sections-64` | ReVIctory PR #3 (FeelsGoodMan2) | The title's physical pages in sections of at most that many MB, not one section per allocation. Allocations of 256 MB or less stay whole (the 185 MB 32-bit heap must be one section), and so does every allocation under Wine |
+| `VICTORY_DSTORAGE_ORDER=oldest` | `ds-order` | ReVIctory `f49e421` (zeex64) | The DirectStorage workers start the oldest submitted batch first, and in a batch its costliest reads first, instead of sharing the workers fairly between queues. The round robin between priorities stays |
+| `VICTORY_DSTORAGE_WAKE=one` | `ds-order` | ReVIctory `f49e421` (zeex64) | A submit wakes one worker per read it adds instead of all 16 |
+| `VICTORY_BCPACK_SIMD=1` | `bcpack-simd` | ReVIctory `89a8e2b` (zeex64) | BCPack streams unpacked by a second decoder that steps the 16 lanes of a round at once with AVX2 and makes the blocks 64 at a time |
+| `VICTORY_KILL_ON_CLOSE=0` turns it off (**on** by default) | none | ReVIctory `3e5cb1d` (zeex64), re-written in C# | The launcher puts the processes it starts in a kill-on-close Windows job |
+
+### What ReVIctory measured
+
+- **Sections.** In a trace, gaps of 90-367 ms on the submitting thread were 89-93 % a title thread waiting in
+  `MapViewOfFile3`/`UnmapViewOfFile2`. The kernel was rebuilding large pages and, under the section's lock,
+  walking all ~100,000 views of the title's one 6.1 GB section. One run waited 225 times in a row, 342 ms of
+  367. A 64 MB section has some thousand views at most. foxhound's `VICTORY_SOFT_VIEWS` (on in these sessions)
+  already keeps the page-mapping copies' views in the books alone, but the title's own `XMemMapPhysicalPages`
+  calls still map host views, so the lock is still there to wait on. Side effect: a section whose pages the
+  title has all freed gives back its commit, which the commit books (`VICTORY_MEMORY_MAP=1`) count as "freed".
+- **Order and wake.** The title retires its batch ring in order, once or twice a frame, and the next texture job
+  list waits on a batch not seen done. Status entries were written 8-11 ms after enqueue but seen done 30-76 ms
+  later. Of the 32 workers' 44.7 s of CPU, 8.4 s went on waking for a submit and finding nothing to do.
+- **BCPack.** One thread's MB out per second on 794 of the title's requests: BC1 97 → 243, BC3 98 → 256, BC5
+  87 → 224, BC6H 46 → 152, BC7 39 → 149. The 16 workers decode on the same 8 cores as the frame's threads while
+  a scene streams in, so time saved there is time given back to them.
+
+### How it was adapted
+
+- **Sections** (`crates/victory-hle/src/modules/xmem.rs`): PR #3's `section_lengths`/`make_sections`, with the
+  default changed from 64 to 0 (one section, as before). Every section goes to the GPU side's in-place census
+  and to the commit books. `runs`, `runs_of` and the page-mapping copies already split runs at a section edge.
+  The GPU side keeps its books of the title's views per view and section (`inplace.rs`), so more sections
+  only mean more entries; in-place heaps (`VICTORY_INPLACE`) turn view memory down already.
+  Tests: the PR's two, with the section size passed in rather than read from the switch.
+- **Order and wake** (`dstorage.rs`): `order_oldest`, `wake_one`, `wake` and `cost` as in ReVIctory, read only
+  from the two switches (ReVIctory also turns them on with its soft pages). The cost table's per-codec rates are
+  from a 9950X3D; only their order is used. ReVIctory counted idle workers to cap the wakes; here they are capped
+  at the worker count. A worker always looks for the next read before it sleeps, so a wake that reaches nobody
+  loses nothing. ReVIctory's `read_ms_mean`/`longest_request` fields were not ported. Tests: the three scheduler
+  tests (oldest first, costliest first within a batch with the status entry still in queue order, priorities
+  kept).
+- **BCPack** (`crates/victory-formats/src/bcpack/fast.rs`, `bcpack/fast/avx2.rs`): ReVIctory's new
+  `bcpack.rs` and `avx2.rs`. foxhound's `bcpack.rs` stays the default decoder and doubles as the tests'
+  reference, in place of ReVIctory's `reference.rs`. The new decoder was changed in three ways to keep it equal to
+  foxhound's: BC7's rotation field is read only in modes 4 and 5 (foxhound's fix, which ReVIctory lacks); block
+  references are counted for the once-a-minute dictionary line; the error type is shared. The tables are parsed
+  for both decoders once (a few hundred KB more); if the new one can't read them, `decode_simd` falls back to the
+  default. The tests run both lane paths (one step at a time, and AVX2 where the CPU has it) against the default
+  decoder on noise, on valid streams of every format, and on the format's own tables.
+- **Job Object** (`launcher/Launcher.cs`, `KillOnClose`): only the launcher's children (victory.exe for the
+  game and for preparing) go in the job, not the launcher, so an Explorer window opened from Logs is left alone.
+  What they start from then on (the warm helpers) is in it too. The launcher's own ways out still end the game
+  politely and let a save finish. The job is the net for the launcher being closed while preparing, ended in
+  Task Manager, or crashing. Before, a victory.exe left behind kept ~27 GB committed.
+
+### How to test
+
+- `.\scripts\ab-test.ps1 -Exe <game> -Variants base,sections-64` (and `ds-order`, `bcpack-simd`) on a route
+  that loads: a fast drive into a new area, a scene cut, a fresh load of the save. Compare the longest frames and
+  the count over 100 ms, not the median, which these shouldn't move. With `sections-64` the log says "title pages
+  in several sections"; add `VICTORY_MEMORY_MAP=1` to see whether "freed" commit falls.
+- BCPack on your own streams, before trusting it in play: run the game once with
+  `VICTORY_BCPACK_SAMPLES=<folder outside the repo>`, then
+  `$env:VICTORY_BCPACK_SAMPLES='<folder>'; cargo test --release -p victory-formats real_samples -- --ignored --nocapture`.
+  It checks every sample byte for byte against the default decoder on both lane paths and prints MB/s for each.
+  The samples are game data: keep them out of the repo.
+- Job Object: start Prepare, then end Foxhound.exe in Task Manager. No victory.exe should be left in the
+  Details tab.
