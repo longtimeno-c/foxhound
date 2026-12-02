@@ -4039,12 +4039,37 @@ mod parts_tests {
 /// the moment after, with the first one's bits still on it, and an asking one
 /// test began was ended by another, so a different test failed in each full
 /// run. Every test here and the other modules' tests that guard, watch or
-/// ask about memory take it first.
+/// ask about memory take it first. Some tests call others that take it too, so
+/// a thread that already holds it takes it again without waiting on itself.
 #[cfg(test)]
-pub(crate) fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn one_at_a_time() -> OneAtATime {
     static ONE: Mutex<()> = Mutex::new(());
+    if HOLDS_ONE.get() {
+        return OneAtATime(None);
+    }
     // A failed test leaves it poisoned; the next ones still run.
-    ONE.lock().unwrap_or_else(|e| e.into_inner())
+    let guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    HOLDS_ONE.set(true);
+    OneAtATime(Some(guard))
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOLDS_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `one_at_a_time` hands out: the lock for the outermost taker, nothing
+/// for a nested one.
+#[cfg(test)]
+pub(crate) struct OneAtATime(Option<std::sync::MutexGuard<'static, ()>>);
+
+#[cfg(test)]
+impl Drop for OneAtATime {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            HOLDS_ONE.set(false);
+        }
+    }
 }
 
 #[cfg(test)]
