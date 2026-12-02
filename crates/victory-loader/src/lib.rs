@@ -25,6 +25,8 @@
 mod console_insn;
 mod crash;
 pub mod frame_rate;
+#[cfg(windows)]
+mod minidump;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
@@ -49,6 +51,8 @@ mod windows;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
+#[cfg(windows)]
+pub use minidump::{WRITER_ARG as MINIDUMP_WRITER_ARG, watch_for_hangs, write_dumps_to, writer_main as minidump_writer_main};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};

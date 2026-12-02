@@ -536,6 +536,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_EXACT_POOL_MB` | 256-320 | buffers for card compares kept for reuse (`0`: none) |
 | `VICTORY_LIBRARY_SAVE_BUSY_S` | `180` | how often the pipeline library may be saved while new pipelines keep coming (20: as before) |
 | `VICTORY_SETTINGS_DUMP`, `VICTORY_SETTINGS_SET` | not set | diagnostics: the title's graphics settings written to a file when they change; single fields of them set (hex `offset:value`) |
+| `VICTORY_DUMP`, `VICTORY_HANG_DUMP`, `VICTORY_DUMP_DIR` | off; 20 s; launcher: `logs\dumps` | `1`: a minidump (every thread's stack, the images' data sections, some hundred MB) on a crash, and when no frame begins for 20 s (`VICTORY_HANG_DUMP`, `0` off; at most 3 a run), before the title's own watchdog crashes on purpose; written by a second run of `victory.exe` (one in-process could hang), the newest 5 kept. `full` adds all memory (about 27 GB). Into the launcher's logs folder, else beside `crashes.log`. Dumps hold the title's data: keep them out of the repository and public issues. After ReVIctory 2260c1d |
 | `VICTORY_WC_BAR`, `VICTORY_COPY_BESIDE` | off | measured 2026-11-28 and left off: the first flickers and breaks faces, the second makes textures load late |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
 | `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |

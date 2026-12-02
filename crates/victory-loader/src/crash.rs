@@ -623,6 +623,15 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);
+        // A minidump with every thread, when VICTORY_DUMP is on.
+        // SAFETY: forwarded from the caller: an exception being dispatched
+        // on this thread.
+        if let Some(path) = unsafe { crate::minidump::write("crash", info) } {
+            let l = format!("  dump: {}
+", path.display());
+            eprint!("{l}");
+            text.push_str(&l);
+        }
         append_to_log(&text);
     }
     #[cfg(feature = "diagnostics")]

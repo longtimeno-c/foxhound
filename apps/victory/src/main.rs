@@ -202,6 +202,14 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Started by a run of ours to write its minidump (VICTORY_DUMP): only that.
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) == Some(victory_loader::MINIDUMP_WRITER_ARG) {
+            std::process::exit(victory_loader::minidump_writer_main(&args[1..]));
+        }
+    }
     // Before anything uses Direct3D 12: the Agility SDK version it reads (agility.rs).
     #[cfg(windows)]
     agility::match_d3d12_core();
