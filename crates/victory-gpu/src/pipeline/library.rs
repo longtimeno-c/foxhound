@@ -705,6 +705,10 @@ pub(crate) fn save(now: bool) {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let every = if crate::residency::pressured() { SAVE_EVERY_PRESSURED } else { SAVE_EVERY };
         if !now && last.is_some_and(|t| t.elapsed() < every) {
+            drop(last);
+            if every == SAVE_EVERY_PRESSURED {
+                save_lists(dir);
+            }
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -804,6 +808,49 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+}
+
+/// `VICTORY_EARLY_LIST_SAVE=1` (off by default): while the library's save
+/// waits out [`save`]'s interval under memory pressure (600 s), the early list
+/// and the slow list are still written, at most every 20 s: they are a few
+/// kilobytes, where the library is a gigabyte. Without it, a session that ran
+/// pressured and was then ended from outside (the Task Manager) kept only
+/// what its first minutes drew with: 23 of some 2,000 title pipelines
+/// (2026-12-02, last save at 00:22:48, pressure from 00:23:35, ended 00:28:42),
+/// so the next start made the rest of them at first draw again, and its
+/// warm-up could not put them first.
+fn save_lists(dir: &std::path::Path) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_LIST_SAVE").is_some_and(|v| v == "1")) {
+        return;
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+    match written {
+        Ok(()) => tracing::info!(
+            early = used.len(),
+            "the early list saved, the library's save waiting under memory pressure (VICTORY_EARLY_LIST_SAVE=1)"
+        ),
+        Err(e) => {
+            // Tried again with the next save.
+            USED_CHANGED.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "the early list not saved");
+        }
+    }
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
