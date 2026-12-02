@@ -73,6 +73,11 @@ $presets = [ordered]@{
     'card-rec'      = @{ VICTORY_CARD_REC = '1' }
     # #287, a texture's blind hash done once a frame while it finds the texture unchanged (may be a frame stale)
     'blind-once'    = @{ VICTORY_TEXTURE_BLIND_ONCE = '1' }
+    # #337, the lists' preludes recorded in parallel (pairs with VICTORY_PREP_SPLIT)
+    'preludes-wide' = @{ VICTORY_PRELUDES_WIDE = '1' }
+    'split-wide'    = @{ VICTORY_PREP_SPLIT = '1'; VICTORY_PRELUDES_WIDE = '1' }
+    # #358, the HUD and menus at their size on the Series X 1440p profile (a picture fix: look, don't time)
+    'ui-1440p'      = @{ VICTORY_LEGACY_UI_1440P = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

@@ -90,6 +90,9 @@ and measuring starts at its first frame line plus `--warmup`.
 | `memory-map` | `VICTORY_MEMORY_MAP=1` | the title's commit books each minute (any build, see docs/memory-commit.md); the memory map line too in a diagnostics build |
 | `card-rec` | `VICTORY_CARD_REC=1` | upstream PR #404, the card's steps recorded on a thread of their own |
 | `blind-once` | `VICTORY_TEXTURE_BLIND_ONCE=1` | upstream PR #287. A texture may be one frame stale: look for it |
+| `preludes-wide` | `VICTORY_PRELUDES_WIDE=1` | upstream PR #337, the lists' preludes recorded in parallel |
+| `split-wide` | `VICTORY_PREP_SPLIT=1` + `VICTORY_PRELUDES_WIDE=1` | the two together: preludes in parallel on the sending thread |
+| `ui-1440p` | `VICTORY_LEGACY_UI_1440P=1` | upstream PR #358, the HUD and menus at their size at 1440p. A picture fix: compare by eye, not by frame time |
 
 Every run also gets `VICTORY_BENCHMARK=1`, so every frame's time is logged. To add a preset, add one line to
 the `$presets` table at the top of `scripts\ab-test.ps1`.
