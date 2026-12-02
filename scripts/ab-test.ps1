@@ -139,6 +139,8 @@ $presets = [ordered]@{
     'pipe-wait-100' = @{ VICTORY_PIPELINE_WAIT_MS = '100' }
     # docs/city-drops.md: the submitting thread's parts that grow with a city's draws (write-watch asks, refreshes, card steps)
     'city-cpu'      = @{ VICTORY_ASK_NEAR = '1'; VICTORY_FOUND_WIDE = '1'; VICTORY_WIDE_LATCH = '1'; VICTORY_COPY_OUTSIDE_LOCK = '1'; VICTORY_PLAN_AHEAD = '1'; VICTORY_CARD_REC = '1' }
+    # docs/cpu3.md: a submission's write-watch asking made on 4 threads, a run of pages to each
+    'ask-wide'      = @{ VICTORY_ASK_WIDE = '4' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

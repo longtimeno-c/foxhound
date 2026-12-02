@@ -416,7 +416,6 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -429,6 +428,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        kernel_asked(started.elapsed().as_nanos() as u64, failed, if failed { 0 } else { count as u64 });
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -457,6 +457,173 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         Some(pages)
     })
+}
+
+/// Since the last frame line, every build: the kernel's askings (calls), those it refused (a run
+/// across two reservations or into memory that is not write-watched; [`ask_run`] then asks by
+/// halves), their nanoseconds on all threads, and the 4 KiB pages they found written and reset.
+static KERNEL: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn kernel_asked(ns: u64, failed: bool, pages: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    KERNEL[0].fetch_add(1, Relaxed);
+    KERNEL[1].fetch_add(u64::from(failed), Relaxed);
+    KERNEL[2].fetch_add(ns, Relaxed);
+    KERNEL[3].fetch_add(pages, Relaxed);
+}
+
+/// [`KERNEL`], taken: calls, refused, nanoseconds, pages found written.
+pub(crate) fn kernel_asks() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| KERNEL[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Since the last frame line, every build: of the submitting thread's asking of the write watch
+/// (the line's "asking the write watch"), nanoseconds waiting for the asking begun beside the
+/// first steps (`VICTORY_ASK_FIRST`); the asking where it stands, that wait among them; guarding
+/// the view memory the lists refresh ([`guard_ahead`]); and the submissions.
+pub(crate) static ASK_SPLIT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The split of [`ASK_SPLIT`] and the kernel's askings on all threads
+/// ([`kernel_asks`]), per frame, for the frame-rate line: what of the asking is the
+/// kernel's, and what is not (docs/cpu3.md).
+pub(crate) fn ask_split_line(frames: f64) {
+    let ms: [f64; 3] = std::array::from_fn(|i| ASK_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);
+    let submissions = ASK_SPLIT[3].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let [calls, refused, ns, pages] = kernel_asks();
+    if submissions <= 0.0 && calls == 0 {
+        return;
+    }
+    tracing::info!(
+        "the write watch's asking per frame: the submitting thread {:.2} ms waiting for the asking begun beside the first \
+         steps, {:.2} ms asking itself, {:.2} ms guarding the view memory its lists refresh, in {submissions:.1} submissions; \
+         the kernel on all threads {:.1} calls ({:.1} refused, asked again by halves), {:.2} ms, {:.0} pages of 4 KiB found \
+         written and reset (VICTORY_ASK_WIDE={})",
+        ms[0],
+        (ms[1] - ms[0]).max(0.0),
+        ms[2],
+        calls as f64 / frames,
+        refused as f64 / frames,
+        ns as f64 / 1e6 / frames,
+        pages as f64 / frames,
+        std::env::var("VICTORY_ASK_WIDE").unwrap_or_else(|_| "0".into()),
+    );
+}
+
+/// `VICTORY_ASK_WIDE=<threads>` (off by default; 1 to 8): the runs of one asking ([`ask_ahead`],
+/// so a submission's one asking too) are asked of the kernel on that many threads kept for it
+/// and the asking thread, a run to a thread, where they were asked one after the other.
+///
+/// Why: the submitting thread spends 5.6 ms a frame asking the write watch in ordinary scenes and
+/// 12 ms in the city (logs of 2026-12-02, docs/cpu3.md). Apart from the game on a 5700X3D, with
+/// twelve other threads of the process busy, resetting 8,000 written pages over 1 GiB in eight
+/// regions took 2.7 ms on one thread and 1.9 on four; 32,000 pages 3.3 and 1.5 ms. What the
+/// kernel's share of the 5.6-12 ms is, the "the write watch's asking" line says (every build).
+///
+/// What changes: nothing of what is asked or found. The runs lie apart, the pages of all of them
+/// are held ([`Askings`]) as before, and their answers go into the journal together, as before;
+/// only the kernel calls run side by side. The threads kept for it take no lock: they only call
+/// the kernel, into answer buffers of their own.
+fn ask_wide() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| ask_wide_threads(std::env::var("VICTORY_ASK_WIDE").ok().as_deref()))
+}
+
+/// The threads [`ask_wide`] keeps for `setting` (0: off).
+fn ask_wide_threads(setting: Option<&str>) -> usize {
+    setting.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(8)
+}
+
+/// What the threads of [`ask_wide`] share for one asking: the pieces, the runs, the next run to
+/// take, and the answers with how many runs are done.
+struct WideAsking {
+    pieces: Vec<(usize, usize)>,
+    runs: Vec<(usize, usize)>,
+    next: std::sync::atomic::AtomicUsize,
+    answers: Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>, usize)>,
+    done: Condvar,
+}
+
+impl WideAsking {
+    /// Takes runs until none is left, each asked here and its answers added.
+    fn take_runs(&self) {
+        loop {
+            let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&(from, to)) = self.runs.get(i) else {
+                return;
+            };
+            let (mut asked, mut written) = (Vec::new(), Vec::new());
+            ask_run(&self.pieces[from..to], &mut asked, &mut written);
+            let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+            answers.0.append(&mut asked);
+            answers.1.append(&mut written);
+            answers.2 += 1;
+            if answers.2 == self.runs.len() {
+                self.done.notify_all();
+            }
+        }
+    }
+}
+
+/// The threads kept for [`ask_wide`], and the askings waiting for them.
+static WIDE_ASKS: (Mutex<std::collections::VecDeque<std::sync::Arc<WideAsking>>>, Condvar) =
+    (Mutex::new(std::collections::VecDeque::new()), Condvar::new());
+
+/// [`ask_run`] of each of `runs` (index ranges into `pieces`, and their pages), on the threads of
+/// [`ask_wide`] and this one; returns when all are answered.
+fn ask_runs_wide(
+    pieces: &[(usize, usize)],
+    runs: &[(usize, usize, usize, usize)],
+    asked: &mut Vec<(usize, usize)>,
+    written: &mut Vec<(usize, u16)>,
+) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for n in 0..ask_wide() {
+            let _ = std::thread::Builder::new().name(format!("victory-ask-wide-{n}")).spawn(|| {
+                crate::cores::keep_helper_on_fast_cores("victory-ask-wide");
+                if std::env::var_os("VICTORY_HELPER_PRIORITY").is_none() {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                    // SAFETY: this thread's own priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                }
+                loop {
+                    let asking = {
+                        let mut queue = WIDE_ASKS.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            // (An asking whose runs are all taken is let go by whoever finds it.)
+                            while queue.front().is_some_and(|a| a.next.load(std::sync::atomic::Ordering::Relaxed) >= a.runs.len()) {
+                                queue.pop_front();
+                            }
+                            if let Some(asking) = queue.front() {
+                                break asking.clone();
+                            }
+                            queue = WIDE_ASKS.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    asking.take_runs();
+                }
+            });
+        }
+    });
+    let asking = std::sync::Arc::new(WideAsking {
+        pieces: pieces.to_vec(),
+        runs: runs.iter().map(|&(i, k, ..)| (i, k)).collect(),
+        next: std::sync::atomic::AtomicUsize::new(0),
+        answers: Mutex::new((Vec::new(), Vec::new(), 0)),
+        done: Condvar::new(),
+    });
+    WIDE_ASKS.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(asking.clone());
+    let wake = (runs.len() - 1).min(ask_wide());
+    (0..wake).for_each(|_| WIDE_ASKS.1.notify_one());
+    asking.take_runs();
+    // (All taken: no thread kept for it need look at it again.)
+    WIDE_ASKS.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| !std::sync::Arc::ptr_eq(a, &asking));
+    let mut answers = asking.answers.lock().unwrap_or_else(|e| e.into_inner());
+    while answers.2 < asking.runs.len() {
+        answers = asking.done.wait(answers).unwrap_or_else(|e| e.into_inner());
+    }
+    asked.append(&mut answers.0);
+    written.append(&mut answers.1);
 }
 
 /// Ranges of one submission closer than this are asked about together:
@@ -538,8 +705,12 @@ fn ask_ahead_with_gap(ranges: &[(usize, usize)], max_gap: usize) {
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+    if ask_wide() > 0 && runs.len() >= 2 {
+        ask_runs_wide(&pieces, &runs, &mut asked, &mut written);
+    } else {
+        for &(i, k, ..) in &runs {
+            ask_run(&pieces[i..k], &mut asked, &mut written);
+        }
     }
     note_hot(&written);
     merge_ahead(&mut asked);
@@ -3883,6 +4054,45 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn runs_asked_side_by_side_find_what_one_after_the_other_finds() {
+        assert_eq!(ask_wide_threads(None), 0);
+        assert_eq!(ask_wide_threads(Some("4")), 4);
+        assert_eq!(ask_wide_threads(Some(" 32 ")), 8);
+        assert_eq!(ask_wide_threads(Some("on")), 0);
+        // SAFETY: a fresh write-watched allocation, its own (no other test asks about it), freed
+        // at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let first = p / PAGE;
+        // Pieces in three runs; the run of one piece is left alone, as by `ask_run`.
+        let pieces = [(first, first + 1), (first + 2, first + 3), (first + 5, first + 6), (first + 7, first + 8), (first + 12, first + 13)];
+        let runs = [(0, 2, first, first + 3), (2, 4, first + 5, first + 8), (4, 5, first + 12, first + 13)];
+        let touch = || {
+            for (page, part) in [(0, 0), (2, 3), (5, 15), (7, 1), (12, 0)] {
+                // SAFETY: inside the allocation.
+                unsafe { ((p + page * PAGE + part * KERNEL_PAGE) as *mut u8).write_volatile(1) };
+            }
+        };
+        touch();
+        let (mut asked, mut written) = (Vec::new(), Vec::new());
+        ask_runs_wide(&pieces, &runs, &mut asked, &mut written);
+        touch();
+        let (mut asked_one, mut written_one) = (Vec::new(), Vec::new());
+        for &(i, k, ..) in &runs {
+            ask_run(&pieces[i..k], &mut asked_one, &mut written_one);
+        }
+        asked.sort_unstable();
+        written.sort_unstable();
+        assert_eq!(asked, [(first, first + 3), (first + 5, first + 8)]);
+        assert_eq!(written, [(first, 1), (first + 2, 1 << 3), (first + 5, 1 << 15), (first + 7, 1 << 1)]);
+        assert_eq!((asked, written), (asked_one, written_one));
+        // SAFETY: allocated above.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn omitted_submission_gap_remains_queryable() {

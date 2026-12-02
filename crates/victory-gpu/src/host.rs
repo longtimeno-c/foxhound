@@ -7478,6 +7478,7 @@ impl Host {
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            let asking = std::time::Instant::now();
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
@@ -7486,6 +7487,7 @@ impl Host {
                 // done on the card, which was made after it.
                 Some(first) => {
                     first.wait();
+                    crate::watch::ASK_SPLIT[0].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
                     if waited_for_flights || settled_for_sweep {
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
@@ -7496,9 +7498,13 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            let guarding = std::time::Instant::now();
+            crate::watch::ASK_SPLIT[1].fetch_add((guarding - asking).as_nanos() as u64, Ordering::Relaxed);
             // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
             // the refreshes then find it published.
             crate::watch::guard_ahead(&guarded_refreshes(runs));
+            crate::watch::ASK_SPLIT[2].fetch_add(guarding.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            crate::watch::ASK_SPLIT[3].fetch_add(1, Ordering::Relaxed);
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -11609,6 +11615,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        crate::watch::ask_split_line(frames);
         crate::shadow::unwatched_diff_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
