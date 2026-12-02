@@ -154,11 +154,7 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
-        let key = key.finalize().to_hex()[..32].to_owned();
-        // `VICTORY_SKIP_WARM_BAD=1`: one that hung or ended a warm-up worker.
-        let left_out = left_out(&shaders).or_else(|| {
-            super::library::bad(&key).then_some("named in warm-bad.txt (VICTORY_SKIP_WARM_BAD), left out")
-        });
+        let left_out = left_out(&shaders);
         Pending {
             screen,
             scene_input,
@@ -170,7 +166,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             completion: Completion::default(),
-            key,
+            key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             reported_misses: AtomicU8::new(0),
         }

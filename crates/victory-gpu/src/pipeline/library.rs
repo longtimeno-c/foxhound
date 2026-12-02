@@ -902,44 +902,6 @@ pub(crate) fn slow(key: &str) -> bool {
     slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
 }
 
-/// Whether the title pipeline with `key` is named in `warm-bad.txt`: its
-/// compile hung or ended `victory warm`'s worker process. With
-/// `VICTORY_SKIP_WARM_BAD=1` (off by default) such a pipeline is left out
-/// in the run (`make::Pending`'s `left_out`), its draws dropped, rather
-/// than handed to the driver's compiler in the running title, where the
-/// same hang or crash would end the game. Off, it is compiled as any other.
-/// The file is read once, when first asked after the cache folder is known;
-/// its lines are a key and why, from any driver or translator (warm skips
-/// them in every later warm-up too). (Ported from readmet3xt-lab/foxhound
-/// #412 by kwaadrat.)
-pub(crate) fn bad(key: &str) -> bool {
-    if !crate::asked_for!("VICTORY_SKIP_WARM_BAD") {
-        return false;
-    }
-    static BAD: OnceLock<HashSet<String>> = OnceLock::new();
-    // Not read before the folder is set: an empty set would stay for the run.
-    let Some(dir) = DIR.get() else {
-        return false;
-    };
-    let bad = BAD.get_or_init(|| {
-        let listed = std::fs::read_to_string(dir.join("warm-bad.txt")).unwrap_or_default();
-        let bad: HashSet<String> = listed
-            .lines()
-            .filter_map(|l| l.split(' ').next())
-            .filter(|k| !k.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if !bad.is_empty() {
-            tracing::info!(
-                pipelines = bad.len(),
-                "the pipelines named in warm-bad.txt are left out (VICTORY_SKIP_WARM_BAD=1)"
-            );
-        }
-        bad
-    });
-    bad.contains(key)
-}
-
 /// The title pipeline with `key` took `ms` to make.
 pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
