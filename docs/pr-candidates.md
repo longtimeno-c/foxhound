@@ -20,6 +20,7 @@ first, and the image file on disk is not changed.
 | #322 | `VICTORY_SWEEP_AHEAD=1` | Sweep behind the flights by default, and log slow sweeps |
 | #412 | `VICTORY_SKIP_WARM_BAD=1` | victory-gpu: skip known warm-bad.txt pipelines during live compilation |
 | #301 | `VICTORY_EXEC_LANE_GUARD=1` | Keep the empty-EXEC guard on loops that depend on an inactive lane |
+| #336 | `VICTORY_NEUTRAL_PENDING=1` | Use neutral views for pending compressed textures |
 
 ## #404: card-steps list recorded on a thread of its own (`VICTORY_CARD_REC=1`)
 
@@ -266,3 +267,28 @@ do not translate", as without #70. Not looked at in play.
 **What to watch in an A/B run:** run `victory shaders` and `warm` with the switch set first (it retranslates).
 Then a busy street scene: anything that looks different, and device removals or hangs. The dropped-draws lines
 should not change.
+
+## #336: compressed textures not there yet shown as neutral (`VICTORY_NEUTRAL_PENDING=1`)
+
+By Z2VvZ2Vv. The diff touches `victory-gpu/src/descriptor/host.rs` only (+80/-17) plus a test. No build scripts,
+network access, process execution, DLL loads or file access. Upstream took it in 0.8.3 (fcd1fdf), on by default
+there, with `VICTORY_NEUTRAL_PENDING=0` to turn it off (9fec307); the PR is closed.
+
+**What it does:** a texture slot whose view cannot be made yet (its memory waits for its first allocation) or is
+unmade (its memory was let go) got a typed null view. A null reads as zeros, and a material that decodes centred
+chroma turns zeros green. With the switch, BC1/2/3/4/5/7 UNORM (and sRGB) 2D and 2D-array views show the existing
+1x1 neutral texture instead, the one a deferred upload already shows. Other formats keep their typed nulls.
+
+**Changes from the PR:** the switch, off by default here, so it is `=1` to turn on (upstream's is on unless `=0`).
+With it off, both paths call `null_for` and keep nothing, as before. The PR's test runs with the switch on and also
+checks the null with it off. Upstream's later counters of neutral slots (1296d0c, c4afcfa) are not ported; main's
+own `NEUTRAL_OVER` counts (docs/texture-popin.md) cover the deferred-upload side.
+
+**Evidence (upstream):** a synthetic test on an RTX 3070 Ti and 5070 Ti. The symptom was reported on Linux/RADV
+(VIctory-xmem); there is no in-game capture on Windows.
+
+**Risk:** low. It touches `unmake` and the main view publication path, and reuses existing helpers. A gray patch
+instead of a green one is the worst visible change.
+
+**What to watch in an A/B run:** green flashes on textures while new areas stream in, in `base` first. If `base`
+shows none, the switch has nothing to fix on this PC. Frame times should not change.
