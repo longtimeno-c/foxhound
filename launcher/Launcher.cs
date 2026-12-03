@@ -820,6 +820,10 @@ namespace Foxhound
             "VICTORY_HEAP_SYNC_AT_SUBMIT=1", "VICTORY_HELPER_PRIORITY=1", "VICTORY_AMBIENT=0.8", "VICTORY_AMBIENT_AIR=1.5",
             "VICTORY_AMBIENT_SPECULAR=1", "VICTORY_EARLY_DEPTH=1", "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298",
             "VICTORY_PIPELINE_BOOK=1",
+            // Checked copies of the newest 50 story saves in the chapter library: the title's autosave replaces itself.
+            // A copy is made after the save, by a thread of its own, and is some 280 KB (session of 2026-12-03: autosaves
+            // and a manual save, each copied; the first compared byte for byte). "SAVE_HISTORY=0" in "Further switches": none.
+            "VICTORY_SAVE_HISTORY=50",
         };
 
         // Switches that do not change a shader's translation: left out of the stamp that decides
@@ -831,6 +835,7 @@ namespace Foxhound
             "VICTORY_PLACED_ORDER", "VICTORY_PLACED_READS", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR", "VICTORY_BCPACK_SAMPLES",
             "VICTORY_COMMIT_GROWTH", "VICTORY_DUMP", "VICTORY_DUMP_DIR", "VICTORY_HANG_DUMP",
             "VICTORY_PIPELINE_WAIT_MS",
+            "VICTORY_SAVE_HISTORY", "VICTORY_SLOT_WATCH", "VICTORY_FIRST_USE",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }

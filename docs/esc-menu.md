@@ -235,11 +235,12 @@ profile's saves folder named in `from.txt`.
 - `launcher/Launcher.cs`: the Chapters profile, the Chapters window (`ChaptersForm`, `ChapterLibrary`), the
   `victory-chapter` line and the play after the game ended.
 
-### The saves the title makes, kept (`VICTORY_SAVE_HISTORY=<n>`, off by default; not yet tried with the game)
+### The saves the title makes, kept (`VICTORY_SAVE_HISTORY=<n>`, off by default; the launcher sets 50)
 
 A container holds its newest version only: each commit removes the one before. The title writes its autosave into
 one container again and again, so playing on never adds up to a list of chapters by itself. With
-`VICTORY_SAVE_HISTORY=50`, each story save (`SARC...`) that was committed is also copied whole into the chapter
+`VICTORY_SAVE_HISTORY=50` (the launcher's default since 2026-12-03, after a session in which every save was copied;
+playing a copy from the Chapters window is still untested), each story save (`SARC...`) that was committed is also copied whole into the chapter
 library, and the newest 50 copies stay:
 
 ```text
