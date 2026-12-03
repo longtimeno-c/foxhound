@@ -1332,6 +1332,10 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// A texture placed in title memory that is not all mapped yet: the most
+    /// detailed level whose memory is all there ([`show_whole_from`]; 0:
+    /// all of it is, or nothing was said). Its views begin there.
+    partly: std::sync::atomic::AtomicU32,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -3213,6 +3217,153 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
     hosted(this, false).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
 }
 
+/// Whether a texture uploaded while only part of its memory is mapped is
+/// shown from its first whole level (`VICTORY_PARTLY_CLAMP=1`; off by default:
+/// from the level the title's view names). Ported from upstream 8c21d06 and
+/// c39afc2 (readmet3xt-lab), where it is on.
+///
+/// A placed texture's smaller levels lie first in its memory and are mapped
+/// first. The title writes a view that names more detailed levels before
+/// their memory has arrived; the layer uploaded "what is there" and showed
+/// the title's view, so near surfaces read levels with nothing in them until
+/// the texture was uploaded again: black, then right. Upstream measured some
+/// seven seconds at the median on a street, up to four minutes for a few.
+/// What remains: a shader that reads a level by its number still reads
+/// nothing below the first whole level.
+pub(crate) fn partly_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARTLY_CLAMP").is_some_and(|v| v == "1"))
+}
+
+/// The most detailed level, from `first` on, of a placed texture of
+/// description `desc` whose memory lies inside the first `mapped` bytes of
+/// what a view from `first` reads; `first` itself where that cannot be told
+/// (a layout whose levels are not cut one after another, one level).
+#[cfg(windows)]
+pub(crate) fn first_whole_level(desc: &[u32; 14], first: u32, mapped: u64) -> u32 {
+    let levels = (desc[7] >> 16).clamp(1, 16);
+    first_whole_of(first, levels, mapped, |level| placed_bytes_from(desc, level))
+}
+
+/// [`first_whole_level`] by the bytes a view from each level reads.
+fn first_whole_of(first: u32, levels: u32, mapped: u64, bytes_from: impl Fn(u32) -> Option<u64>) -> u32 {
+    let Some(all) = bytes_from(first) else { return first };
+    if mapped >= all || first + 1 >= levels {
+        return first;
+    }
+    // The bytes must shrink with the level, or the layout is not one this can
+    // tell levels in (`placed_bytes_from` gives the whole texture then).
+    if bytes_from(first + 1).is_none_or(|next| next >= all) {
+        return first;
+    }
+    (first + 1..levels).find(|&level| bytes_from(level).is_some_and(|bytes| bytes <= mapped)).unwrap_or(levels - 1)
+}
+
+/// How the level a partly mapped texture is shown from moves
+/// ([`level_move`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LevelMove {
+    Same,
+    /// Toward fewer levels: safe at once.
+    Fewer,
+    /// Toward more levels: only once their bytes are on the card.
+    More,
+}
+
+/// From `was` to `now`, each the level a texture is shown from, 0 meaning
+/// from where its views say (all of them).
+pub(crate) fn level_move(was: u32, now: u32) -> LevelMove {
+    match now.cmp(&was) {
+        std::cmp::Ordering::Equal => LevelMove::Same,
+        std::cmp::Ordering::Greater => LevelMove::Fewer,
+        std::cmp::Ordering::Less => LevelMove::More,
+    }
+}
+
+/// The level a texture shown from `was` is to be shown from after a look at
+/// a view of it from `first` on that found `level` to be the first one all
+/// there, or (`None`) all that the view reads. A view of the smaller levels
+/// alone says nothing of the more detailed ones: they stay left out until a
+/// view that reads them finds them there. (Upstream shows them all then.)
+pub(crate) fn clamp_from(was: u32, first: u32, level: Option<u32>) -> u32 {
+    level.unwrap_or(was.min(first))
+}
+
+/// Title texture `this` is shown from level `level` on, the most detailed
+/// one all there (0: from where its views say). Whether that changed: its
+/// slots' views are then to be made again.
+#[cfg(windows)]
+pub(crate) fn show_whole_from(this: This, level: u32) -> bool {
+    !this.is_null() && resource(this).host.partly.swap(level, std::sync::atomic::Ordering::Relaxed) != level
+}
+
+/// The level [`show_whole_from`] set for title texture `this` (0: none).
+#[cfg(windows)]
+pub(crate) fn shown_whole_from(this: This) -> u32 {
+    if this.is_null() { 0 } else { resource(this).host.partly.load(std::sync::atomic::Ordering::Relaxed) }
+}
+
+#[cfg(test)]
+mod partly_levels {
+    use super::first_whole_of;
+
+    /// A texture of five levels whose views read 85, 21, 5, 1 and 1 KiB from
+    /// each level on (the two smallest share a block).
+    fn bytes(level: u32) -> Option<u64> {
+        [85u64 << 10, 21 << 10, 5 << 10, 1 << 10, 1 << 10].get(level as usize).copied()
+    }
+
+    #[test]
+    fn a_partly_mapped_texture_begins_at_its_first_whole_level() {
+        // All there: the view's own level.
+        assert_eq!(first_whole_of(0, 5, 85 << 10, bytes), 0);
+        // The largest level's memory has not arrived: from the next one.
+        assert_eq!(first_whole_of(0, 5, 64 << 10, bytes), 1);
+        assert_eq!(first_whole_of(0, 5, 21 << 10, bytes), 1);
+        // Less still: the first level that fits.
+        assert_eq!(first_whole_of(0, 5, 6 << 10, bytes), 2);
+        assert_eq!(first_whole_of(0, 5, 512, bytes), 4);
+        // A view that starts later is asked only about its own levels.
+        assert_eq!(first_whole_of(1, 5, 21 << 10, bytes), 1);
+        assert_eq!(first_whole_of(1, 5, 20 << 10, bytes), 2);
+    }
+
+    /// A texture that arrives in part is clamped at once; it is given more
+    /// levels only by the step that follows the upload (0: all its levels).
+    #[test]
+    fn a_level_moves_toward_fewer_at_once_and_toward_more_after_the_upload() {
+        use super::{LevelMove, level_move};
+        assert_eq!(level_move(0, 0), LevelMove::Same);
+        assert_eq!(level_move(2, 2), LevelMove::Same);
+        // First seen in part, or less of it mapped than before.
+        assert_eq!(level_move(0, 2), LevelMove::Fewer);
+        assert_eq!(level_move(1, 3), LevelMove::Fewer);
+        // More of it mapped, or all of it.
+        assert_eq!(level_move(3, 1), LevelMove::More);
+        assert_eq!(level_move(2, 0), LevelMove::More);
+    }
+
+    /// A slot with a view of the small levels, whole, beside one with a view
+    /// of the detailed ones, not there yet.
+    #[test]
+    fn a_whole_view_of_the_small_levels_does_not_show_the_detailed_ones() {
+        use super::clamp_from;
+        assert_eq!(clamp_from(0, 0, Some(3)), 3);
+        assert_eq!(clamp_from(3, 2, None), 2);
+        assert_eq!(clamp_from(1, 2, None), 1);
+        assert_eq!(clamp_from(0, 2, None), 0);
+        assert_eq!(clamp_from(1, 0, None), 0);
+    }
+
+    #[test]
+    fn a_layout_that_does_not_tell_levels_apart_is_left_alone() {
+        // The whole texture's bytes for every level, or one level.
+        assert_eq!(first_whole_of(0, 5, 10 << 10, |_| Some(85 << 10)), 0);
+        assert_eq!(first_whole_of(0, 1, 10 << 10, bytes), 0);
+        assert_eq!(first_whole_of(0, 5, 10 << 10, |_| None), 0);
+    }
+}
+
 /// The first level a view of title texture `this` may show, if its host
 /// copy is made level by level and some level is held and has memory
 /// (`crate::tiles::Tiled::first_shown`).
@@ -3353,6 +3504,7 @@ fn hand_out_resource(
             no_alias_at: std::sync::atomic::AtomicU64::new(0),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            partly: std::sync::atomic::AtomicU32::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3708,8 +3860,9 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// frame listing, which must not count as a use; and for the texture pass,
+/// which only asks about a texture already made).
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;

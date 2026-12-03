@@ -1100,6 +1100,9 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 6] = [const { AtomicU64::new(
 /// the ones whose first page was not there (asked by the first page alone,
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Since the start: textures uploaded in part whose views were made to
+/// begin at their first whole level (`crate::resource::partly_clamp`).
+pub(crate) static PARTLY_CLAMPED: AtomicU64 = AtomicU64::new(0);
 
 /// Microseconds the pass over textures picked by index spent, since the
 /// last 5-second line, on: looks again at slots uploaded whole (a
@@ -3636,6 +3639,10 @@ impl State {
                 }
             }
             let mut partly = None;
+            // `VICTORY_PARTLY_CLAMP=1`: the level its views begin at is to move
+            // toward more detail once this look's upload has run: the texture,
+            // the level, and where its memory starts.
+            let mut shown_lower: Option<(usize, u32, u64)> = None;
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
@@ -3665,6 +3672,39 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                }
+                // Shown from its first whole level while it is partly mapped,
+                // and from where its view says once it is whole
+                // (`crate::resource::partly_clamp`). Said before the slot's
+                // view is made.
+                if crate::resource::partly_clamp() {
+                    let level = partly.map(|mapped| crate::resource::first_whole_level(resource, first, mapped)).filter(|&l| l > first);
+                    let texture = if level.is_some() {
+                        crate::resource::texture_at(address, resource)
+                    } else {
+                        crate::resource::texture_at_made(address, resource)
+                    };
+                    if let Some(texture) = texture {
+                        let was = crate::resource::shown_whole_from(texture);
+                        let from = crate::resource::clamp_from(was, first, level);
+                        match crate::resource::level_move(was, from) {
+                            // Fewer levels shown: right at once, whatever is
+                            // on the card. Every slot that shows the texture
+                            // is made again from its own record when this
+                            // list has run (a flip of this slot alone is
+                            // dropped while its record is the one it was made
+                            // from, and other slots hold the texture too).
+                            crate::resource::LevelMove::Fewer => {
+                                crate::resource::show_whole_from(texture, from);
+                                PARTLY_CLAMPED.fetch_add(1, Ordering::Relaxed);
+                                list.defer_host(move || crate::descriptor::host::levels_changed_after(address));
+                            }
+                            // More levels shown: only when the upload that
+                            // fills them has run (below).
+                            crate::resource::LevelMove::More => shown_lower = Some((texture as usize, from, address)),
+                            crate::resource::LevelMove::Same => {}
+                        }
+                    }
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -3811,7 +3851,19 @@ impl State {
                 _ => 0,
             };
             let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
+            // The upload that fills the more detailed levels is in this list,
+            // or in one before it: the texture's views begin there from now
+            // on, and its slots are made again, each from its own record, when
+            // this list has run.
+            let show_more = || {
+                if let Some((texture, from, address)) = shown_lower {
+                    crate::resource::show_whole_from(texture as This, from);
+                    list.defer_host(move || crate::descriptor::host::levels_changed_after(address));
+                }
+            };
             if same {
+                // (A draw uploaded it through a table since.)
+                show_more();
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
@@ -3846,8 +3898,9 @@ impl State {
                 continue;
             }
             // The first upload of a texture no list has used: on a queue of
-            // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            // its own, and the slot shows it as soon as that has run. (Not if
+            // the levels shown are to move with it: that waits for a list.)
+            let ahead = if late && !tabled && shown_lower.is_none() && texture.is_some_and(crate::pool::fresh) {
                 rest(3, || {
                     crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
                 })
@@ -3942,6 +3995,7 @@ impl State {
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
             }
+            show_more();
             if tabled {
                 // Nothing was staged here, so nothing is counted or spent,
                 // and the staging buffer stays: taking it away made the

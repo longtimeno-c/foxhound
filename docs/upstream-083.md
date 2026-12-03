@@ -69,7 +69,8 @@ small, not taken yet, **skip** = not relevant here.
 | Frame generation 14 fps lock, 100 ms pipeline wait, page-file growth as commit, mesh X-only dispatch, neutral pending (#336), EXEC lane guard (#301), miss depth (#368), by-address alive (#333), differential uploads, Present aside, NVIDIA group atomics (#402), card steps aside (#404), warm-bad (#412) | b36cd3e, 03a5791, 89574ee, fcd1fdf, 34550bd, f7d88a9, c96ee2c, d0ec58b, a46a66e, 8713051, e922ac0, 59ce361 | have (ported earlier; #404 as `VICTORY_CARD_REC`, #412 as `VICTORY_SKIP_WARM_BAD`, #287 as `VICTORY_TEXTURE_BLIND_ONCE`, faces as `VICTORY_FACE_KERNELS`, working set as `VICTORY_WORKING_SET=title`) | - | - |
 | Journal short, priority tiers, spare cap | 3fc2a34, 1de09ec, 43c3149 | have (same names) | - | - |
 | Guards by the 4 KiB page | 1940d6e, b1e11f8, 23a6057 | not taken | **test first**: 570 lines in the write watch's fault path, off upstream; a first drive had 2,900 one-page faults a frame and needed a "hot" follow-up; no frame times given. SandBar port (38 MB a frame copied again, 11 MB of it on changed pages) | upstream `VICTORY_GUARD_PAGES`, `_MOST` (8), `_HOT_MS` |
-| Texture streaming fixes | 8c21d06 + c39afc2 (`PARTLY_CLAMP`: near surfaces black until a texture's detailed levels arrive), 6cc71c6 (small packed textures made each other stale: flat wrong colours), 771655c, a97c971, 5a76c68 (slots left waiting), 710c7f3 + f50668f (grey stand-in's alpha just under a half: no stippled sheets; stand-ins for 1D/3D/cube), 1b2678b (`TEXTURE_BURST`, ours is a different `TEXTURE_BURST_MS`) | not here | **next**, picture: the likeliest upstream help for pop-in and flicker | - |
+| Texture streaming fixes | 6cc71c6 (small packed textures made each other stale: flat wrong colours), 771655c, a97c971, 5a76c68 (slots left waiting), 710c7f3 + f50668f (grey stand-in's alpha just under a half: no stippled sheets; stand-ins for 1D/3D/cube), 1b2678b (`TEXTURE_BURST`, ours is a different `TEXTURE_BURST_MS`) | not here | **next**, picture: the likeliest upstream help for pop-in and flicker | - |
+| Partly streamed textures shown from their first whole level | 8c21d06 + c39afc2; on upstream | ported by perf083, off; differs in two places (docs note below) | test, picture: less black or garbage on near surfaces while streaming | `VICTORY_PARTLY_CLAMP=1`, `partly-clamp` |
 | Memory pressure side effects | 4197d4d (the list upload pool kept at 64 MB under pressure), 0c552fd (128 MB of scratch chunks kept); on upstream | ported by perf083, off | **test now** on a PC under pressure all play | `VICTORY_LIST_UPLOAD_FLOOR=1`, `VICTORY_SPARE_WARM_MB=128`, `pressure-keep`; with ours, `VICTORY_SWEEP_ASIDE=1`, `sweep-aside`, `pressure-all` |
 | Idle card memory let go sooner | 6462865 (`TEXTURES_GONE_MS`, `CARD_WINDOW_IDLE_MS`) | not here | skip: no fps gain given, and `VICTORY_RAM_KEEP_S` bounds the windows | - |
 | Streaming I/O | 9bdf3f9 (`FILE_BUFFERED`: read-only opens through the file cache; 80,000 small unbuffered reads at load), 0433dc9 + d406463 (`DSTORAGE_SAME`: repeat reads into unchanged destinations complete at once, 44 % of bytes read on the street) | not here | next (RAM: the file cache is standby memory) | - |
@@ -129,6 +130,13 @@ What this says:
 What was done about it is in the table above and the presets of docs/ab-testing.md. For the median, the switches that
 touch the largest parts are ones ported before: `REFRESH_MIN`, `GPU_RO_SKIP` + `_GUARD`, `ASK_NEAR`, `CARD_SETS`,
 `CLEAN_WORDS`.
+
+## Where the ports of perf083 differ from upstream
+
+- **PARTLY_CLAMP.** A view of a texture's small levels alone, all there, does not bring the detailed levels back
+  (upstream shows them all then, so two slots with different views could leave the detailed one black). And a texture
+  that a draw's table uploaded whole since is given its levels back too (upstream leaves it coarse). A texture whose
+  levels move is never uploaded on the copy queue ahead of the lists. Upstream's `partly_watch` statistics were not taken.
 
 ## The four "texture and memory settings on for everyone" (2f1fb79)
 

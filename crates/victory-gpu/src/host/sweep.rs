@@ -213,6 +213,12 @@ pub(super) fn line() {
         window_bytes >> 20,
         u8::from(aside()),
     );
+    if crate::resource::partly_clamp() {
+        tracing::info!(
+            "textures not all mapped yet that were shown from their first whole level since the start (VICTORY_PARTLY_CLAMP=1): {}",
+            crate::draw::PARTLY_CLAMPED.load(Ordering::Relaxed)
+        );
+    }
 }
 
 /// Drops spare scratch chunks while host memory is pressured, the oldest
