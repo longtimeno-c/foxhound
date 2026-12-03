@@ -11379,7 +11379,9 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
-        self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
+        let ms = (now - self.last).as_secs_f32() * 1000.0;
+        self.intervals.push(ms);
+        crate::firstuse::presented(ms);
         self.last = now;
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {

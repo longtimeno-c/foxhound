@@ -2147,6 +2147,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        let _first = crate::firstuse::first(&p.used, crate::firstuse::Step::Bind, &p.name);
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2225,8 +2226,10 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
+            let first = crate::firstuse::first(&p.used, crate::firstuse::Step::Set, &p.name);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
+            drop(first);
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
@@ -4180,8 +4183,10 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        let first = crate::firstuse::first(&p.used, crate::firstuse::Step::Draw, &p.name);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        drop(first);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4808,8 +4813,10 @@ impl State {
             if x > 65_535 {
                 once!(x, "a mesh dispatch of more groups than the host takes: cut");
             }
+            let first = crate::firstuse::first(&p.used, crate::firstuse::Step::Draw, &p.name);
             // SAFETY: an open list with everything set.
             unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+            drop(first);
             self.drew(Some(p));
             self.mesh_scissor(list, false);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5310,11 +5317,13 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let began = pipeline.and_then(|p| crate::firstuse::first(&p.used, crate::firstuse::Step::Draw, &p.name));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            drop(began);
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5528,11 +5537,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let began = pipeline.and_then(|p| crate::firstuse::first(&p.used, crate::firstuse::Step::Draw, &p.name));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            drop(began);
             self.drew(pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

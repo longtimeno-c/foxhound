@@ -367,7 +367,7 @@ rewrites were of this kind ("of the same kind elsewhere").
 |---|---|---|
 | a slot keeping an unrelated texture (best supported for the patches) | `KEEP_SHOWN=2` kept 1.6 million; a frame or two long, as here; hard edges that follow the body's surface, as another texture on its coordinates gives | the same shape three times wants the same old texture three times, or a slot of few users |
 | a slot showing nothing (best supported for the vest) | solid black, for as long; the trim is another material | a null normal or roughness map would look black too, so which texture is open |
-| slots rewritten for a texture that is on the card (`SHOW_READY`'s case) | this is *why* a texture long shown can be away: the title writes it into another slot. 2,000 to 5,700 slots in 5 s were such | |
+| slots rewritten for a texture that is on the card (`SHOW_READY`'s case) | this is *why* a texture long shown can be away: the title writes it into another slot | this build did not count them apart; the line "slots new to a texture" does since `SHOW_READY` |
 | buffers or constants of the material | one material at a time, and the right picture after. The ignored test `each_submission_reads_its_own_copy_in_pc_memory` shows that of three submissions prepared ahead the first two read the third's bytes, where the host copy is in the PC's memory. It fails the same on b74ef8b, before these changes | with `CARD_BUFFERS_MIN_KB=64` nearly all copies are on the card, where the same test passes. Nothing was counted |
 
 **Is `KEEP_SHOWN=2` worse than 0 or 1?** Not more often wrong, but wrong in another way. The same slots are away for the

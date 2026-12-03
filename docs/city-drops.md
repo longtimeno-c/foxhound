@@ -171,3 +171,25 @@ says any of them would gain a frame.
 | Frame rate | 30 | as before |
 | Process priority | High; close other programs | the city frame is CPU-bound on both sides: THIN alone takes 4.5-6 cores at 8-10 fps |
 | `VICTORY_PIPELINE_WAIT_MS` | 100, once `pipe-wait-100` is confirmed | caps the spikes of pipelines still made in play |
+
+## A frame of 5.2 seconds (2026-12-03, 11:28:47)
+
+Frame 31695 of the run of 11:02 took 5,215 ms. No shader was translated and hardly a pipeline made in it. Some 70
+pipelines were bound for the first time, most of them made minutes before, 15 to 380 ms apart, and the threads that
+translate lists spent about 21 s in the ten frames around it. About 10 GB of the process's private memory was out of
+RAM then, with the page file on a hard disk. Best guess: the pipelines' memory had been paged out, and each first use
+read it back. Not excluded: work the driver leaves to a pipeline's first use, or a lock.
+
+`VICTORY_FIRST_USE=1` (off by default; another number is the limit in ms) tells them apart. A frame of 100 ms or more
+gets a line: how many pipelines were bound, set and drawn with for the first time, the time that took on all threads,
+how much of it the thread had a core, and the process's hard faults in the frame (Windows' count, asked every 50 ms
+on a thread of its own, so off by that much at the ends).
+
+| The line shows | Then |
+|---|---|
+| long first uses, hardly any of it on a core, hundreds of hard faults or more | paging: RAM, or the page file on an SSD |
+| long first uses, most of it on a core | the driver's work, or ours in binding (compare "setting them" and the first draws with the whole) |
+| long first uses, little on a core, few hard faults | a lock, or no free core |
+| short first uses | something else |
+
+Not timed: indirect draws, and reads of pages that belong to no pipeline (they show in the hard faults only).

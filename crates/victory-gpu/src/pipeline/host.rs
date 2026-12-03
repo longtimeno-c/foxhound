@@ -377,6 +377,8 @@ impl Stage {
 }
 
 pub(crate) struct HostPipeline {
+    /// What lists have done with it ([`crate::firstuse`]).
+    pub(crate) used: crate::firstuse::Used,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -642,6 +644,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                used: Default::default(),
                 compute: true,
                 mesh: false,
                 pso,
@@ -695,6 +698,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                used: Default::default(),
                 compute: false,
                 mesh: true,
                 pso,
@@ -811,6 +815,7 @@ impl HostPipeline {
             "host graphics state"
         );
         Some(HostPipeline {
+            used: Default::default(),
             compute: false,
             mesh: false,
             pso,
