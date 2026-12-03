@@ -192,6 +192,8 @@ $presets = [ordered]@{
     'pressure-all'  = @{ VICTORY_SWEEP_ASIDE = '1'; VICTORY_SPARE_WARM_MB = '128'; VICTORY_LIST_UPLOAD_FLOOR = '1'; VICTORY_PRESSURE_RELATIVE = '1' }
     # docs/upstream-083.md (upstream 8c21d06, c39afc2): a texture not all mapped yet shown from its first whole level (a picture fix: look)
     'partly-clamp'  = @{ VICTORY_PARTLY_CLAMP = '1' }
+    # docs/upstream-083.md (upstream 6cc71c6): small textures packed in one 4 KiB block no longer make each other's slots null (a picture fix)
+    'stale-apart'   = @{ VICTORY_STALE_TEXTURES = 'apart' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

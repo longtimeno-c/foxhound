@@ -213,6 +213,11 @@ pub(super) fn line() {
         window_bytes >> 20,
         u8::from(aside()),
     );
+    tracing::info!(
+        "slots with a newer view written beside theirs in one 4 KiB block, not over it, since the start: {} (made stale, unless \
+         VICTORY_STALE_TEXTURES=apart)",
+        crate::descriptor::host::STALE_LEFT.load(Ordering::Relaxed)
+    );
     if crate::resource::partly_clamp() {
         tracing::info!(
             "textures not all mapped yet that were shown from their first whole level since the start (VICTORY_PARTLY_CLAMP=1): {}",
