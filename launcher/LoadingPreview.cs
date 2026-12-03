@@ -209,7 +209,7 @@ namespace Foxhound
             using (LoadingView v = new LoadingView(1536, 864, 1.02f, LoadingForm.Steps(false, true), 1, false))
             {
                 using (Graphics g = Graphics.FromImage(white)) g.Clear(Color.White);
-                using (Surface s = v.MakePicture(white, 0))
+                using (Surface s = v.MakePicture(white))
                 {
                     Color worst = s.Bitmap.GetPixel(700, v.TextArea.Top);
                     foreach (Color c in new Color[] { LoadingView.Faint, LoadingView.Soft, LoadingView.Bright, LoadingView.White })
@@ -278,10 +278,8 @@ namespace Foxhound
                 v.Cancel.Enabled = v.Skip.Enabled = s.Ending == null;
                 v.Skip.Focus = v.Cancel.Hover = stage == "focus";
                 v.Update(s, t);
-                Surface[] all = new Surface[LoadingView.Copies(animate)];
-                for (int i = 0; i < all.Length; i++) all[i] = v.MakePicture(art, i);
-                v.SetPictures(all, t);
-                // Long enough for the picture to be there and the bar at its end.
+                v.SetPicture(v.MakePicture(art));
+                // Long enough for the bar to be at its end.
                 for (int i = 0; i < 12; i++) { t += 800; s.Began += 800; v.Update(s, t); }
                 using (Bitmap desk = new Bitmap(width, height, PixelFormat.Format24bppRgb))
                 using (Graphics g = Graphics.FromImage(desk))
@@ -425,7 +423,7 @@ namespace Foxhound
             });
             Say(f, p, "40,000 of 88,586 pipelines", 40000, 88586, 170);
             Wait(6000);
-            Cost("a still bar (the picture drifts, the clock counts)", 15000, null);
+            Cost("a still bar (the clock counts)", 15000, null);
             if (shot != null) f.Invoke((Action)delegate { Shot(f, shot); });
             // A flood of output: how long the window makes a caller wait.
             long most = 0, lines = 0;

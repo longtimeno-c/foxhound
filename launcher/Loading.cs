@@ -3,9 +3,9 @@
 // its progress, and Skip and Cancel.
 //
 // The processor is busy with the shaders meanwhile, so drawing is made to cost next to nothing: the picture is
-// scaled once, with the gradient in it (the gradient only changes with the height and the picture only drifts
-// sideways, so it moves along unseen), into a few copies a fraction of a pixel apart; the text is drawn once a
-// second or when it changes; and a frame is a copy of those (BitBlt, AlphaBlend) of only the part that changed.
+// scaled once, with the gradient in it, and stands still (a moving one stutters while the shaders take every core);
+// the text is drawn once a second or when it changes; and a frame is a copy of those (BitBlt, AlphaBlend) of only
+// the part that changed.
 // Nothing is drawn while minimised, and nothing moves when Windows' animation effects are off or over a remote
 // desktop.
 //
@@ -139,9 +139,7 @@ namespace Foxhound
         public static readonly Color Bright = Color.FromArgb(255, 170, 78);   // Theme.Accent, lighter: small text over a picture
         static readonly Color Deep = Color.FromArgb(11, 12, 16);
 
-        const int Phases = 4;                  // copies of the picture, a quarter of a pixel apart
-        const double DriftPeriod = 110000;     // ms, there and back
-        const double FadeMs = 420, ArtMs = 900;
+        const double FadeMs = 420;
 
         public readonly int W, H;
         public readonly float U;               // pixels in a unit of the layout
@@ -152,14 +150,13 @@ namespace Foxhound
         public Rectangle SkipRect, CancelRect, MinimiseRect;
         public const string SkipText = "Skip: compile while playing";
 
-        readonly int span, margin, panelTop, labelY, headY, barY, barH, countY, noteY, noteH, lineY;
+        readonly int margin, panelTop, labelY, headY, barY, barH, countY, noteY, noteH, lineY;
         readonly Surface back;
         readonly Surface top;                  // the mark and the window's button
         Surface text, textBefore;              // the panel's text now, and the stage's before it while fading
-        Surface[] pictures;
-        double pictureAt = -1, fadeAt = -1, lastBar = -1;
-        int drift;
-        bool driftDrawn;
+        Surface picture;
+        bool pictureDrawn;
+        double fadeAt = -1, lastBar = -1;
         double shown;                          // the bar's end, 0..1, following the true one
         LoadingState state = new LoadingState();
         string drawnText = "", drawnTop = "", drawnBar = "";
@@ -170,7 +167,6 @@ namespace Foxhound
             W = w; H = h; U = unit; this.steps = steps; this.firstStep = firstStep; Animate = animate;
             bool narrow = W / U < 1000;
             margin = P(narrow ? 34 : 52);
-            span = Math.Max(8, W * 5 / 100);
             // From the bottom up.
             lineY = H - P(narrow ? 22 : 34) - P(17);
             noteH = P(19) * (narrow ? 4 : 3);
@@ -228,11 +224,10 @@ namespace Foxhound
             return a;
         }
 
-        // Copy `phase` of the picture: filled over the window and the room it drifts in, moved left by a fraction of
-        // a pixel, the gradient in it. (Any thread.)
-        public Surface MakePicture(Bitmap source, int phase)
+        // The picture, filled over the window, the gradient in it. (Any thread.)
+        public Surface MakePicture(Bitmap source)
         {
-            int w = W + span + 2;
+            int w = W;
             Surface s = new Surface(w, H);
             try
             {
@@ -246,7 +241,7 @@ namespace Foxhound
                     float k = Math.Max(w / (float)source.Width, H / (float)source.Height);
                     float dw = source.Width * k, dh = source.Height * k;
                     // What does not fit is cut at both sides alike; of a tall picture less at the top.
-                    float x = (w - dw) / 2 - phase / (float)Phases, y = (H - dh) * (dh > H * 1.3f ? 0.3f : 0.5f);
+                    float x = (w - dw) / 2, y = (H - dh) * (dh > H * 1.3f ? 0.3f : 0.5f);
                     g.DrawImage(source, new PointF[] { new PointF(x, y), new PointF(x + dw, y), new PointF(x, y + dh) },
                         new RectangleF(0, 0, source.Width, source.Height), GraphicsUnit.Pixel, edge);
                 }
@@ -276,28 +271,12 @@ namespace Foxhound
             catch (Exception) { s.Dispose(); throw; }
         }
 
-        public static int Copies(bool animate) { return animate ? Phases : 1; }
-
-        // One copy (the picture stands still until there are all) or all of them. They are this view's from now on.
-        public void SetPictures(Surface[] made, double now)
+        // The picture is this view's from now on.
+        public void SetPicture(Surface made)
         {
-            if (pictures == null) pictureAt = now;
-            Drop(pictures);
-            pictures = made;
-            driftDrawn = false;
-            driftFrom = now;
-        }
-
-        double driftFrom;
-
-        static void Drop(Surface[] all) { if (all != null) foreach (Surface s in all) if (s != null) s.Dispose(); }
-
-        // Where the drift is, in steps of 1/Phases pixel: from the middle, slowly to and fro.
-        int Drift(double now)
-        {
-            int middle = span / 2 * Phases;
-            if (!Animate || pictures == null || pictures.Length < Phases) return middle;
-            return middle + (int)Math.Round(Math.Sin((now - driftFrom) * 2 * Math.PI / DriftPeriod) * (span / 2 - 1) * Phases);
+            if (picture != null) picture.Dispose();
+            picture = made;
+            pictureDrawn = false;
         }
 
         // ---- a frame ----
@@ -336,10 +315,9 @@ namespace Foxhound
             want = state.Known ? "k" + (int)(shown * W * 4) : Animate ? "r" + (long)now : "s";
             if (want != drawnBar) { drawnBar = want; dirty.Add(BarRect()); }
 
-            int to_ = Drift(now);
-            if (to_ != drift || !driftDrawn || Appearing(now))
+            if (!pictureDrawn)
             {
-                drift = to_; driftDrawn = true;
+                pictureDrawn = true;
                 dirty.Clear();
                 dirty.Add(all);
             }
@@ -347,12 +325,10 @@ namespace Foxhound
             return dirty;
         }
 
-        bool Appearing(double now) { return Animate && pictures != null && now - pictureAt < ArtMs + 120; }
-
         // Whether something moves fast enough to want the short interval.
         public bool Moving(double now)
         {
-            return Animate && (!state.Known || fadeAt >= 0 || Appearing(now) || state.Done / (double)state.Total - shown > 0);
+            return Animate && (!state.Known || fadeAt >= 0 || state.Done / (double)state.Total - shown > 0);
         }
 
         Rectangle BarRect() { return new Rectangle(margin - P(8), barY - P(8), W - 2 * margin + P(16), barH + P(16)); }
@@ -363,21 +339,13 @@ namespace Foxhound
         {
             r.Intersect(new Rectangle(0, 0, W, H));
             if (r.IsEmpty) return;
-            double there = pictures == null ? 0 : Animate ? Math.Min(1, (now - pictureAt) / ArtMs) : 1;
-            if (there < 1)
+            if (picture == null)
             {
                 LoadingNative.GdiFlush();
                 using (Graphics g = Graphics.FromImage(back.Bitmap))
                 using (SolidBrush b = new SolidBrush(Deep)) g.FillRectangle(b, r);
             }
-            if (pictures != null)
-            {
-                Surface p = pictures[pictures.Length < Phases ? 0 : drift % Phases];
-                int x = drift / Phases + r.X;
-                there = there * there * (3 - 2 * there);
-                if (there < 1) LoadingNative.GdiAlphaBlend(back.Dc, r.X, r.Y, r.Width, r.Height, p.Dc, x, r.Y, r.Width, r.Height, Blend(there, false));
-                else LoadingNative.BitBlt(back.Dc, r.X, r.Y, r.Width, r.Height, p.Dc, x, r.Y, 0x00CC0020);
-            }
+            else LoadingNative.BitBlt(back.Dc, r.X, r.Y, r.Width, r.Height, picture.Dc, r.X, r.Y, 0x00CC0020);
             Lay(top, 0, r, 1);
             double t = fadeAt < 0 ? 1 : Math.Min(1, (now - fadeAt) / FadeMs);
             if (t < 1) Lay(textBefore, panelTop, r, Math.Max(0, 1 - 1.8 * t));
@@ -687,8 +655,8 @@ namespace Foxhound
 
         public void Dispose()
         {
-            Drop(pictures); pictures = null;
-            Drop(new Surface[] { back, top, text, textBefore });
+            foreach (Surface s in new Surface[] { picture, back, top, text, textBefore }) if (s != null) s.Dispose();
+            picture = null;
             foreach (Font f in fonts.Values) f.Dispose();
             fonts.Clear();
         }
@@ -744,7 +712,7 @@ namespace Foxhound
 
         readonly object gate = new object();
         readonly LoadingState next = new LoadingState();   // (under gate) the newest report
-        Surface[] made;                           // (under gate) pictures the window has not taken yet
+        Surface made;                             // (under gate) the picture, until the window takes it
         bool closed;                              // (under gate)
         readonly Stopwatch clock = Stopwatch.StartNew();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -867,31 +835,22 @@ namespace Foxhound
             {
                 using (Bitmap picture = LoadingArt.Choose(ownPicture, gameFolder, new Size(v.W, v.H), out PictureSource))
                 {
-                    if (!Hand(new Surface[] { v.MakePicture(picture, 0) })) return;
-                    int n = LoadingView.Copies(v.Animate);
-                    if (n == 1) return;
-                    Surface[] all = new Surface[n];
-                    try { for (int i = 0; i < n; i++) all[i] = v.MakePicture(picture, i); }
-                    catch (Exception) { foreach (Surface s in all) if (s != null) s.Dispose(); throw; }
-                    Hand(all);
+                    Hand(v.MakePicture(picture));
                 }
             }
-            catch (Exception) { }   // (no memory: the dark background or the still picture stays)
+            catch (Exception) { }   // (no memory: the dark background stays)
         }
 
-        // Gives the window pictures to take at its next frame; false: it is closed.
-        bool Hand(Surface[] pictures)
+        // Gives the window its picture, to take at its next frame (dropped if it is closed).
+        void Hand(Surface picture)
         {
-            Surface[] old;
-            bool taken;
+            Surface old;
             lock (gate)
             {
-                taken = !closed;
-                old = taken ? made : pictures;
-                if (taken) made = pictures;
+                old = closed ? picture : made;
+                if (!closed) made = picture;
             }
-            if (old != null) foreach (Surface s in old) s.Dispose();
-            return taken;
+            if (old != null) old.Dispose();
         }
 
         // ---- what is shown (any thread) ----
@@ -953,7 +912,7 @@ namespace Foxhound
 
         void DrawFrame()
         {
-            Surface[] taken;
+            Surface taken;
             lock (gate)
             {
                 now = next.Copy();
@@ -974,12 +933,12 @@ namespace Foxhound
             }
             if (view == null)
             {
-                if (taken != null) foreach (Surface s in taken) s.Dispose();
+                if (taken != null) taken.Dispose();
                 timer.Interval = 500;
                 Invalidate(true);
                 return;
             }
-            if (taken != null) view.SetPictures(taken, t);
+            if (taken != null) view.SetPicture(taken);
             // Minimised: only the title on the taskbar is kept.
             if (WindowState == FormWindowState.Minimized) { timer.Interval = 1000; return; }
             view.Skip = Look(skip, now.CanSkip);
@@ -990,8 +949,8 @@ namespace Foxhound
                 Invalidate(r, false);
                 foreach (Control c in Controls) if (c.Visible && c.Bounds.IntersectsWith(r)) c.Invalidate();
             }
-            // Short steps only while something moves quickly; the picture's drift needs some 8 a second.
-            int wanted = !view.Animate ? 250 : view.Moving(t) ? 33 : 100;
+            // Short steps only while the bar or the text moves.
+            int wanted = view.Moving(t) ? 33 : 250;
             if (timer.Interval != wanted) timer.Interval = wanted;
         }
 
@@ -1046,9 +1005,9 @@ namespace Foxhound
             if (disposing)
             {
                 timer.Dispose();
-                Surface[] left;
+                Surface left;
                 lock (gate) { closed = true; left = made; made = null; }
-                if (left != null) foreach (Surface s in left) s.Dispose();
+                if (left != null) left.Dispose();
                 if (view != null) { view.Dispose(); view = null; }
             }
             base.Dispose(disposing);
