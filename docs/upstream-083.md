@@ -78,7 +78,7 @@ small, not taken yet, **skip** = not relevant here.
 | Repeat reads of the title's streaming | 0433dc9, ad49c2d, d406463, and the page counts of ae3dfb3 (a piece read again into a destination that still holds its bytes completes at once); off on upstream | ported by perf083, off | test: on upstream's street drive 9 GB of 36 GB read were distinct. Saves reading and inflating, and the writes that make textures and copies be looked at again. How much repeats here is not known: the line's first number says | `VICTORY_DSTORAGE_SAME=1`, `dstorage-same` |
 | Memory pressure side effects | 4197d4d (the list upload pool kept at 64 MB under pressure), 0c552fd (128 MB of scratch chunks kept); on upstream | ported by perf083, off | **test now** on a PC under pressure all play | `VICTORY_LIST_UPLOAD_FLOOR=1`, `VICTORY_SPARE_WARM_MB=128`, `pressure-keep`; with ours, `VICTORY_SWEEP_ASIDE=1`, `sweep-aside`, `pressure-all` |
 | Idle card memory let go sooner | 6462865 (`TEXTURES_GONE_MS`, `CARD_WINDOW_IDLE_MS`) | not here | skip: no fps gain given, and `VICTORY_RAM_KEEP_S` bounds the windows | - |
-| Pipeline caches growing every launch (#164) | c909a69 (early list forgets keys no run asked for in five runs), 56ee495 (library rebuilt from what a run uses), 8b610ce (warm: at most 8 processes) | not here | next (boot time, DXCache on a full C:) | - |
+| Pipeline caches growing every launch (#164) | c909a69 (early list forgets keys no run asked for in five runs), 56ee495 (library rebuilt from what a run uses), 8b610ce (warm: at most 8 processes) | not here | later: nothing to trim on this PC yet. On 2026-12-02 the early list held 2,926 of at most 100,000 pipelines and the library was 36 MB. A rebuilt library also drops what a full `warm` made for places not visited | - |
 | Descriptor and mapping locks | 6e4cff9 (`VIEWS_SPLIT`, on, and unconditional hash maps), ab22657 (`SHAPE_CACHE`), 9d16e4d (`MAP_ONCE`, worst streaming frame 300-555 to 170-210 ms in VIctory-NVIDIA), 40dc11b (`JOIN_COPIES` across lists) | not here (our `VICTORY_JOIN_COPIES` is another change) | test first: each touches hot shared tables | - |
 | Read-only/WC card memory | 9ab484a ... 8e4e1c7 (`CARD_WORDS_KEPT`, turned on and then off again for a kernel-page fault) | not here | skip until upstream settles it | - |
 | VRAM savers for small cards | 0aab0c5 (`STREAM_BOUND`), c9d1c41 (`LOOSE_READ`), ee2cc1f... (`WINDOWS_TILED`), abc9aeb | not here | skip on 12 GB (README: about 280 MB less) | - |
@@ -141,6 +141,12 @@ touch the largest parts are ones ported before: `REFRESH_MIN`, `GPU_RO_SKIP` + `
   (upstream shows them all then, so two slots with different views could leave the detailed one black). And a texture
   that a draw's table uploaded whole since is given its levels back too (upstream leaves it coarse). A texture whose
   levels move is never uploaded on the copy queue ahead of the lists. Upstream's `partly_watch` statistics were not taken.
+
+- **FLIP_REQUEUE, NEUTRAL_*, GONE_NEUTRAL, FILE_BUFFERED** are off here unless set, and on upstream; their counters and
+  log lines are there with the switches off too. FILE_BUFFERED does not read a null path for its log line.
+- **DSTORAGE_SAME** takes only the page counts of ae3dfb3, not its `READS_AGAIN` lines. It asks whether the card may have
+  written the destination in a *copy* of title memory. It was not tried together with `VICTORY_PLACED_READS=1`: test
+  the two apart first.
 
 ## The four "texture and memory settings on for everyone" (2f1fb79)
 
