@@ -6791,6 +6791,19 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, true)
 }
 
+/// Whether the card may have written title memory `[address, address + len)`
+/// in a copy of ours: a copy that holds it (or either end of it) was ever
+/// declared written by shaders, or a submission not yet copied back may be
+/// writing there. No copy is made by asking. Conservative ("ever", not
+/// "since"): for DirectStorage's `VICTORY_DSTORAGE_SAME`, which skips a
+/// repeat only where the card cannot have changed the bytes.
+pub fn card_may_have_written(address: u64, len: u64) -> bool {
+    let end = address.saturating_add(len.max(1));
+    [(address, len), (address, 1), (end - 1, 1)].into_iter().any(|(at, n)| {
+        peek(at, n).is_some_and(|copy| copy.written() || copy.writes_pending_in(address as usize, end as usize))
+    })
+}
+
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;

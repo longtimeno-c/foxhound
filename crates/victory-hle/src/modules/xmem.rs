@@ -611,6 +611,60 @@ struct Shown {
     pages: HashMap<(usize, usize), Vec<usize>>,
     /// Address, bytes, section, first page.
     long: Vec<(usize, usize, usize, usize)>,
+    /// How often a page stopped being shown at an address, by the page's
+    /// section and index; counted only when asked for ([`count_let_go`]).
+    let_go: HashMap<(usize, usize), u32>,
+}
+
+/// Whether [`Shown::let_go`] is kept ([`count_let_go`]).
+static COUNT_LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How often [`Shown::let_go`] was emptied for its size: a count from before
+/// says nothing about one from after.
+static LET_GO_EMPTIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// From now on a page that stops being shown at an address is counted
+/// ([`pages_let_go`]): for DirectStorage's repeats (`VICTORY_DSTORAGE_SAME`;
+/// upstream ae3dfb3, whose streaming lines were not taken).
+pub(crate) fn count_let_go() {
+    COUNT_LET_GO.store(true, Ordering::Relaxed);
+}
+
+/// How often the pages under bytes `[offset, offset + len)` of `pages`
+/// stopped being shown at an address since [`count_let_go`], summed, and how
+/// often the counts were emptied (two sums compare only with the same
+/// number there).
+pub(crate) fn pages_let_go(pages: &[usize], offset: usize, len: usize) -> (u64, u32) {
+    let numbers = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or_default();
+    let slices: Vec<Slice> = {
+        let table = page_table();
+        numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
+    };
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let sum = slices
+        .iter()
+        .filter_map(|slice| shown.let_go.get(&(Arc::as_ptr(&slice.section) as usize, slice.index)))
+        .map(|&n| u64::from(n))
+        .sum();
+    (sum, LET_GO_EMPTIED.load(Ordering::Relaxed))
+}
+
+/// As [`pages_let_go`] for the pages that title addresses `[at, at + len)`
+/// show now, and how many of its 64 KiB pages show one (none: memory that is
+/// not pages of the books, or nothing mapped there). Waits for the title's
+/// mapping call under way, if any: for the lines that ask, not for play.
+pub(crate) fn address_let_go(at: usize, len: usize) -> (u64, u32, usize) {
+    let slices: Vec<Slice> = {
+        let physical = physical();
+        (at / PAGE..at.saturating_add(len).div_ceil(PAGE)).filter_map(|page| physical.slice_at(page * PAGE)).collect()
+    };
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let sum = slices
+        .iter()
+        .filter_map(|slice| shown.let_go.get(&(Arc::as_ptr(&slice.section) as usize, slice.index)))
+        .map(|&n| u64::from(n))
+        .sum();
+    (sum, LET_GO_EMPTIED.load(Ordering::Relaxed), slices.len())
 }
 
 /// Pages of a view noted page by page in [`Shown::pages`].
@@ -636,20 +690,41 @@ impl Shown {
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        let section = Arc::as_ptr(&slice.section) as usize;
         if len / PAGE > SHORT {
+            let before = self.long.len();
             self.long.retain(|view| view.0 != base);
+            if self.long.len() != before && COUNT_LET_GO.load(Ordering::Relaxed) {
+                for k in 0..len / PAGE {
+                    self.left((section, slice.index + k));
+                }
+            }
             return;
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
         for k in 0..len / PAGE {
             let key = (section, slice.index + k);
             if let Some(at) = self.pages.get_mut(&key) {
+                let before = at.len();
                 at.retain(|&at| at != base + k * PAGE);
+                let left = at.len() != before;
                 if at.is_empty() {
                     self.pages.remove(&key);
                 }
+                if left && COUNT_LET_GO.load(Ordering::Relaxed) {
+                    self.left(key);
+                }
             }
         }
+    }
+
+    /// The page `key` stopped being shown at an address ([`Shown::let_go`]).
+    fn left(&mut self, key: (usize, usize)) {
+        // (Bounded: a title's pages are some hundred thousand.)
+        if self.let_go.len() >= 1 << 21 {
+            self.let_go.clear();
+            LET_GO_EMPTIED.fetch_add(1, Ordering::Relaxed);
+        }
+        *self.let_go.entry(key).or_default() += 1;
     }
 
     /// Where the title sees the page at `slice`: addresses and bytes.

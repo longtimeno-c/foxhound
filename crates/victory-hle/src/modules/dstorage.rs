@@ -149,8 +149,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let identity = file_identity(&kept, &file);
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, identity });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -278,6 +279,36 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// What file this is, for [`same`]: a number of its own for every open,
+    /// with the path it was opened by, its size and its last write time
+    /// hashed in. A file object's address (or a handle) comes again after a
+    /// close; this does not.
+    identity: u64,
+}
+
+/// [`File::identity`] for a file opened by `path` now.
+fn file_identity(path: &str, file: &std::fs::File) -> u64 {
+    static OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let open = OPENS.fetch_add(1, Ordering::Relaxed) + 1;
+    let meta = file.metadata().ok();
+    let written = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut h = blake3::Hasher::new();
+    h.update(&open.to_le_bytes());
+    h.update(&(path.len() as u64).to_le_bytes());
+    h.update(path.as_bytes());
+    h.update(&meta.map_or(0, |m| m.len()).to_le_bytes());
+    h.update(&written.to_le_bytes());
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or([0; 8]))
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        same::closed(self.identity);
+    }
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -1584,6 +1615,20 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
+    if same::holds(request) {
+        return Ok(());
+    }
+    let done = execute_inner(request, options, &fail);
+    if done.is_ok() {
+        same::wrote(request);
+    }
+    done
+}
+
+mod same;
+
+/// [`execute`] once it is known the request must run.
+fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -> HRESULT) -> Result<(), HRESULT> {
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
     if options & (ZLIB | BCPACK) == 0 {
