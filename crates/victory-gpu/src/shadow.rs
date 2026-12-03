@@ -4219,7 +4219,7 @@ mod stale_tests {
 
 /// Copies of windows outside buffers let go since the start, and their
 /// bytes.
-static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
@@ -4290,8 +4290,28 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    trim_exact_pool(crate::residency::pressured());
-    let gone: Vec<Arc<Shadow>> = {
+    let idle_for = |s: &Arc<Shadow>, idle_ms: u64| {
+        Arc::strong_count(s) == 1
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            && crate::host::references(&s.buffer) == 1
+    };
+    let gone: Vec<Arc<Shadow>> = if crate::host::sweep_aside() {
+        // Looked for beside the lists' own asks; those found are asked
+        // about again under the lock they are taken out with, as `loose` may
+        // have handed one out in between.
+        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle: Vec<(u64, u64)> = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            map.iter().filter(|(_, s)| idle_for(s, idle_ms)).map(|(key, _)| *key).collect()
+        };
+        if idle.is_empty() {
+            return;
+        }
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        idle.into_iter()
+            .filter_map(|key| if map.get(&key).is_some_and(|s| idle_for(s, idle_ms)) { map.remove(&key) } else { None })
+            .collect()
+    } else {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -4299,15 +4319,7 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let idle: Vec<(u64, u64)> = map.iter().filter(|(_, s)| idle_for(s, idle_ms)).map(|(key, _)| *key).collect();
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
@@ -7736,7 +7748,12 @@ impl ExactStore {
                 Vec::new()
             }
         };
-        drop(drained);
+        if crate::host::sweep_aside() {
+            // The bury thread drops them.
+            crate::host::retire_resources(drained.into_iter().map(|b| b.buffer).collect());
+        } else {
+            drop(drained);
+        }
     }
 
     fn snapshot(&self) -> (usize, usize, u64) {
@@ -7750,8 +7767,8 @@ impl ExactStore {
 /// lookup and a GPU-quarantined recycling pool.
 static EXACT: ExactStore = ExactStore::new();
 
-/// Called by [`let_go_idle`] during the once-per-second submission sweep.
-fn trim_exact_pool(pressured: bool) {
+/// Called before [`let_go_idle`] in the once-per-second submission sweep.
+pub(crate) fn trim_exact_pool(pressured: bool) {
     let (_, finished_sub) = crate::host::submissions();
     EXACT.trim(crate::frame::current(), finished_sub, pressured);
 }

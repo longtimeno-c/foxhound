@@ -434,161 +434,6 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
-///
-/// `settle`: how long the submitting thread waited for the card to make a
-/// moment with nothing in the air for it (`None`: it did not), told with
-/// the parts' times when the two come to [`SWEEP_SLOW`] or more.
-fn sweep(settle: Option<std::time::Duration>) {
-    let began = std::time::Instant::now();
-    // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
-    crate::inplace::tick();
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
-        return;
-    }
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
-    }
-    let mut times = SweepTimes::new(began);
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::residency::refresh();
-    times.part("residency refresh");
-    let pressured = crate::residency::pressured();
-    if pressured {
-        trim_spare_chunks();
-        times.part("trims under pressure");
-    }
-    trim_idle_chunks();
-    crate::list::trim_idle_lists();
-    trim_idle_preludes();
-    crate::lean::start_line();
-    times.part("idle chunks, lists and preludes");
-    let video_memory = host().and_then(|h| h.video_memory());
-    if crate::asked_for!("VICTORY_BENCHMARK")
-        && let Some([local_budget, local_use, shared_budget, shared_use]) = video_memory
-    {
-        let game_textures = crate::resource::KINDS[1].load(Ordering::Relaxed);
-        let host_textures = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
-        tracing::info!(target: "victory_gpu::benchmark",
-            frame = crate::frame::current(),
-            local_budget_mib = local_budget >> 20, local_use_mib = local_use >> 20,
-            shared_budget_mib = shared_budget >> 20, shared_use_mib = shared_use >> 20,
-            game_textures_mib = game_textures >> 20,
-            render_textures_mib = host_textures.saturating_sub(game_textures) >> 20,
-            mapped_tiles_mib = crate::tiles::given_total() >> 20,
-            texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
-            buffer_mirrors_mib = crate::shadow::live_span_bytes() >> 20,
-            scratch_mib = ALIVE[4].load(Ordering::Relaxed) >> 20,
-            pool_free_mib = crate::pool::texture_room() >> 20,
-            "video memory sample");
-    }
-    crate::pool::room(video_memory);
-    times.part("card memory and room");
-    crate::pipeline::trim_library();
-    times.part("pipeline library trim");
-    crate::shadow::let_go_idle();
-    times.part("idle copies of title memory");
-    crate::texture::let_go_idle();
-    times.part("idle textures");
-    crate::resource::let_go_idle();
-    times.part("idle resources");
-    times.tell(settle, pressured);
-}
-
-/// (Ported from readmet3xt-lab/foxhound #322 by Kajcsi, from VIctory-NVIDIA
-/// e90c7c88.) A sweep and its settle together this long or longer are told
-/// in the log (at most one line in five seconds: the slowest since the last
-/// line). Every build; it only reads the clock.
-const SWEEP_SLOW: std::time::Duration = std::time::Duration::from_millis(25);
-
-/// The parts of one [`sweep`] and how long each took.
-struct SweepTimes {
-    began: std::time::Instant,
-    at: std::time::Instant,
-    parts: Vec<(&'static str, std::time::Duration)>,
-}
-
-impl SweepTimes {
-    fn new(began: std::time::Instant) -> Self {
-        SweepTimes { began, at: std::time::Instant::now(), parts: Vec::with_capacity(8) }
-    }
-
-    fn part(&mut self, what: &'static str) {
-        let now = std::time::Instant::now();
-        self.parts.push((what, now - self.at));
-        self.at = now;
-    }
-
-    /// Says in the log how long the sweep stood the submitting thread, if
-    /// [`SWEEP_SLOW`] or more: at once when no line came in five seconds,
-    /// else the slowest is kept for the next line.
-    fn tell(self, settle: Option<std::time::Duration>, pressured: bool) {
-        use std::time::Duration;
-        static LINE: Mutex<SlowSweeps> = Mutex::new(SlowSweeps { at: None, held: None, count: 0 });
-        let sweep = self.began.elapsed();
-        let total = sweep + settle.unwrap_or_default();
-        if total < SWEEP_SLOW {
-            return;
-        }
-        let ms = |d: Duration| d.as_secs_f64() * 1e3;
-        let parts: Vec<String> = self
-            .parts
-            .iter()
-            .filter(|(_, d)| *d >= Duration::from_millis(1))
-            .map(|(what, d)| format!("{what} {:.1}", ms(*d)))
-            .collect();
-        let this = SlowSweep { total, settle: settle.unwrap_or_default(), sweep, pressured, parts: parts.join(", ") };
-        let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
-        line.count += 1;
-        let slowest = match line.held.take() {
-            Some(held) if held.total > this.total => held,
-            _ => this,
-        };
-        if line.at.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
-            line.held = Some(slowest);
-            return;
-        }
-        tracing::info!(
-            total_ms = format_args!("{:.1}", ms(slowest.total)),
-            settle_ms = format_args!("{:.1}", ms(slowest.settle)),
-            sweep_ms = format_args!("{:.1}", ms(slowest.sweep)),
-            pressured = slowest.pressured,
-            slow_sweeps = line.count,
-            parts = %slowest.parts,
-            "a slow sweep: the submitting thread stood this long for it (the slowest since the last line; parts of 1 ms or more)"
-        );
-        line.at = Some(std::time::Instant::now());
-        line.count = 0;
-    }
-}
-
-/// See [`SweepTimes::tell`].
-struct SlowSweeps {
-    at: Option<std::time::Instant>,
-    held: Option<SlowSweep>,
-    count: u64,
-}
-
-struct SlowSweep {
-    total: std::time::Duration,
-    settle: std::time::Duration,
-    sweep: std::time::Duration,
-    pressured: bool,
-    parts: String,
-}
-
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -2697,6 +2542,17 @@ impl<T> Spare<T> {
         None
     }
 
+    /// Takes out the things given longest ago until at most `keep` bytes are kept, with their
+    /// bytes.
+    fn take_past(&mut self, keep: u64) -> Vec<(T, u64)> {
+        let mut n = 0;
+        while n < self.kept.len() && self.bytes > keep {
+            self.bytes -= self.kept[n].1;
+            n += 1;
+        }
+        self.kept.drain(..n).map(|(t, s, _)| (t, s)).collect()
+    }
+
     /// Takes out the things given before `before` milliseconds, with their
     /// bytes: those nobody asked for since (the last given are taken first).
     fn take_older(&mut self, before: u64) -> Vec<(T, u64)> {
@@ -2783,25 +2639,6 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         }
     }
     // Freed outside the lock.
-    drop(freed);
-}
-
-/// Drops spare scratch chunks kept idle when host memory is pressured.
-fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept).into_iter().map(|(c, s, _)| (c, s)).collect()
-    };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
     drop(freed);
 }
 
@@ -3244,6 +3081,25 @@ const LIST_UPLOAD_MAX_BUCKET: u64 = 16 << 20;
 const LIST_UPLOAD_POOL_LIMIT: u64 = 64 << 20;
 const LIST_UPLOAD_POOL_PRESSURED: u64 = 16 << 20;
 
+/// What the pool of list upload buffers keeps while the PC's memory is short:
+/// 16 MB, or with `VICTORY_LIST_UPLOAD_FLOOR=1` (off by default) all of
+/// [`LIST_UPLOAD_POOL_LIMIT`]. The buffers lists in flight use come back the
+/// next frame; cut to 16 MB they are made anew for as long as the pressure
+/// holds. (Upstream 4197d4d, readmet3xt-lab, where it is on; after VIctory
+/// AMD eb7ca478 by eikkapine, GPL-3.0.)
+fn list_upload_pool_pressured() -> u64 {
+    static FLOOR: OnceLock<bool> = OnceLock::new();
+    if *FLOOR.get_or_init(|| std::env::var_os("VICTORY_LIST_UPLOAD_FLOOR").is_some_and(|v| v == "1")) {
+        LIST_UPLOAD_POOL_LIMIT
+    } else {
+        LIST_UPLOAD_POOL_PRESSURED
+    }
+}
+
+/// List upload buffers made because the pool had none of the size, since the
+/// last line that says so.
+static LIST_UPLOADS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 static LIST_UPLOAD_POOL: Mutex<(Vec<ListUpload>, u64)> = Mutex::new((Vec::new(), 0));
 
 fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> {
@@ -3257,6 +3113,7 @@ fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> 
         }
     }
     let make_size = if alloc_size <= LIST_UPLOAD_MAX_BUCKET { alloc_size } else { size };
+    LIST_UPLOADS_MADE.fetch_add(1, Ordering::Relaxed);
     let (buffer, data) = if shared { host.shared_buffer(make_size)? } else { host.upload_buffer(make_size)? };
     name(&buffer, || format!("list upload {make_size:#x}"));
     Some(ListUpload { buffer, data: data as usize, size: make_size, shared })
@@ -3267,7 +3124,7 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
         return;
     }
     let limit = if crate::residency::pressured() {
-        LIST_UPLOAD_POOL_PRESSURED
+        list_upload_pool_pressured()
     } else {
         LIST_UPLOAD_POOL_LIMIT
     };
@@ -3516,7 +3373,7 @@ pub(crate) fn late_free_present() -> bool {
 /// the idle chunks, lists and preludes are those given back after their
 /// submissions ran) and drops it by [`retire`], which waits for the
 /// submissions running. With `VICTORY_UPCOPY_CHECK=1` the settle stays: its
-/// look needs the card at rest. The slow-sweep line ([`SWEEP_SLOW`]) shows
+/// look needs the card at rest. The slow-sweep line (`sweep::SWEEP_SLOW`) shows
 /// the settle's cost with this off.
 fn sweep_ahead() -> bool {
     crate::asked_for!("VICTORY_SWEEP_AHEAD")
@@ -5099,6 +4956,9 @@ mod ro_found;
 pub(crate) mod present_aside;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
+mod sweep;
+use sweep::sweep;
+pub(crate) use sweep::aside as sweep_aside;
 mod sweep_every;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -11697,6 +11557,7 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+                sweep::line();
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
@@ -13137,6 +12998,22 @@ mod spare {
         assert_eq!(spare.take(1), Some(2));
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
+    }
+
+    /// Under pressure the oldest go until the rest fits; none is kept with nothing allowed
+    /// (`VICTORY_SPARE_WARM_MB`).
+    #[test]
+    fn the_oldest_go_down_to_what_is_kept() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.take_past(0).is_empty());
+        for (thing, size) in [(1, 4), (2, 1), (3, 4)] {
+            assert_eq!(spare.give(thing, size, 100), None);
+        }
+        assert!(spare.take_past(9).is_empty());
+        assert_eq!(spare.take_past(6), vec![(1, 4)]);
+        assert_eq!(spare.bytes, 5);
+        assert_eq!(spare.take_past(0), vec![(2, 1), (3, 4)]);
+        assert_eq!((spare.bytes, spare.kept.len()), (0, 0));
     }
 
     /// What was given before a moment comes out, the rest stays, and the

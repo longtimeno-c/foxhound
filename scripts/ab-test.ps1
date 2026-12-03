@@ -184,6 +184,12 @@ $presets = [ordered]@{
     'card-sets'     = @{ VICTORY_CARD_SETS = '1' }
     # docs/upstream-083.md (upstream 2f1fb79): 0.8.3's four texture and memory settings that its launcher sets for everyone
     'upstream-four' = @{ VICTORY_KEEP_SHOWN = '2'; VICTORY_QUEUE_SNAPSHOT = '1'; VICTORY_TEXTURE_STAGE_MS = '24'; VICTORY_PRESSURE_RELATIVE = '1' }
+    # docs/upstream-083.md (ours): what the sweep lets go of under memory pressure dropped by the bury thread
+    'sweep-aside'   = @{ VICTORY_SWEEP_ASIDE = '1' }
+    # docs/upstream-083.md (upstream 0c552fd, 4197d4d): pools of buffers in use kept through memory pressure
+    'pressure-keep' = @{ VICTORY_SPARE_WARM_MB = '128'; VICTORY_LIST_UPLOAD_FLOOR = '1' }
+    # the three above with pressure by the PC's own size: what a 32 GB PC would run with
+    'pressure-all'  = @{ VICTORY_SWEEP_ASIDE = '1'; VICTORY_SPARE_WARM_MB = '128'; VICTORY_LIST_UPLOAD_FLOOR = '1'; VICTORY_PRESSURE_RELATIVE = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

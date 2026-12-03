@@ -70,7 +70,8 @@ small, not taken yet, **skip** = not relevant here.
 | Journal short, priority tiers, spare cap | 3fc2a34, 1de09ec, 43c3149 | have (same names) | - | - |
 | Guards by the 4 KiB page | 1940d6e, b1e11f8, 23a6057 | not taken | **test first**: 570 lines in the write watch's fault path, off upstream; a first drive had 2,900 one-page faults a frame and needed a "hot" follow-up; no frame times given. SandBar port (38 MB a frame copied again, 11 MB of it on changed pages) | upstream `VICTORY_GUARD_PAGES`, `_MOST` (8), `_HOT_MS` |
 | Texture streaming fixes | 8c21d06 + c39afc2 (`PARTLY_CLAMP`: near surfaces black until a texture's detailed levels arrive), 6cc71c6 (small packed textures made each other stale: flat wrong colours), 771655c, a97c971, 5a76c68 (slots left waiting), 710c7f3 + f50668f (grey stand-in's alpha just under a half: no stippled sheets; stand-ins for 1D/3D/cube), 1b2678b (`TEXTURE_BURST`, ours is a different `TEXTURE_BURST_MS`) | not here | **next**, picture: the likeliest upstream help for pop-in and flicker | - |
-| Memory pressure side effects | 4197d4d (`LIST_UPLOAD_FLOOR`: the list upload pool kept at 64 MB under pressure), 0c552fd (`SPARE_WARM_MB`: 128 MB of scratch chunks kept), 6462865 (`TEXTURES_GONE_MS`, `CARD_WINDOW_IDLE_MS`) | not here | next: both exist because a 32 GB PC sat under pressure all play; with `PRESSURE_RELATIVE` they matter less | - |
+| Memory pressure side effects | 4197d4d (the list upload pool kept at 64 MB under pressure), 0c552fd (128 MB of scratch chunks kept); on upstream | ported by perf083, off | **test now** on a PC under pressure all play | `VICTORY_LIST_UPLOAD_FLOOR=1`, `VICTORY_SPARE_WARM_MB=128`, `pressure-keep`; with ours, `VICTORY_SWEEP_ASIDE=1`, `sweep-aside`, `pressure-all` |
+| Idle card memory let go sooner | 6462865 (`TEXTURES_GONE_MS`, `CARD_WINDOW_IDLE_MS`) | not here | skip: no fps gain given, and `VICTORY_RAM_KEEP_S` bounds the windows | - |
 | Streaming I/O | 9bdf3f9 (`FILE_BUFFERED`: read-only opens through the file cache; 80,000 small unbuffered reads at load), 0433dc9 + d406463 (`DSTORAGE_SAME`: repeat reads into unchanged destinations complete at once, 44 % of bytes read on the street) | not here | next (RAM: the file cache is standby memory) | - |
 | Pipeline caches growing every launch (#164) | c909a69 (early list forgets keys no run asked for in five runs), 56ee495 (library rebuilt from what a run uses), 8b610ce (warm: at most 8 processes) | not here | next (boot time, DXCache on a full C:) | - |
 | Descriptor and mapping locks | 6e4cff9 (`VIEWS_SPLIT`, on, and unconditional hash maps), ab22657 (`SHAPE_CACHE`), 9d16e4d (`MAP_ONCE`, worst streaming frame 300-555 to 170-210 ms in VIctory-NVIDIA), 40dc11b (`JOIN_COPIES` across lists) | not here (our `VICTORY_JOIN_COPIES` is another change) | test first: each touches hot shared tables | - |
@@ -92,6 +93,42 @@ do nothing and reads the title's pointers only through `ReadProcessMemory`. The 
 the title's own `VirtualProtect` is forwarded (only the CPU bits, with the switch on). The rest are in-process
 locks and tables. a22f620 is a port of VIctory-NVIDIA code (GPL-3.0-or-later), 618da3c of MIT-0 code, 1940d6e (not
 taken) of SandBar GPL-3.0: all compatible with this repo's GPL-3.0-or-later.
+
+## The slow minutes of 2026-12-02 (agent perf083)
+
+Log `foxhound-20261202-212754.log` (package 590887c, none of the ports above on). From 21:40 to 21:48 the median
+frame was 47-71 ms with 390-810 frames a minute over 50 ms. The thread that prepares submissions worked as long as the
+frame took, so it is the limit; the card was 64-78 % busy. Its time, averages per frame in ms:
+
+| Minute | Frame (median) | Draws | Asking the watch | Refreshes | Rest of the lists' steps | Planning card steps | Copies on the card | Bytes under flights | Waiting for flights | Free RAM, MB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 21:33 (good) | 33.4 | 1,200 | 4.7 | 6.4 | 3.6 | 0.9 | 2.5 | 1.0 | 0.3 | 5,600 |
+| 21:36 | 45.6 | 4,600 | 6.9 | 11.5 | 6.8 | 3.9 | 4.3 | 2.1 | 0.3 | 3,600 |
+| 21:42 | 52.7 | 6,600 | 8.1 | 13.3 | 7.1 | 5.7 | 4.4 | 2.5 | 2.4 | 3,300 |
+| 21:44 | 58.7 | 8,100 | 10.3 | 16.5 | 7.9 | 5.5 | 4.6 | 2.1 | 1.8 | 2,100 |
+| 21:47 (worst) | 71.3 | 10,200 | 12.3 | 19.6 | 10.0 | 6.8 | 5.0 | 2.3 | 4.8 | 1,060 |
+| 21:49 (over) | 37.7 | 3,700 | 6.0 | 9.3 | 5.9 | 2.9 | 3.1 | 1.7 | 1.2 | 3,800 |
+
+What this says:
+
+- **The median is draws, not memory.** The time follows the draw count (1,200 to 10,200) in every part. 21:36 was slow
+  at 4,600 draws before the pressure began.
+- **Refreshes and asking are half of it,** and the windows of title memory are the part that grows fastest: their
+  asking and planning went from 2.7 to 20.1 ms a frame of thread time, the taking from 1.9 to 12.6 ms for 5.6 to 35 MB.
+  Their share of title memory pages out of the working set rose from 33 % to 68 %; the copies' own pages were 0 % out,
+  so `VICTORY_WINDOW_LOCK_MB` (docs/window-refresh.md) has **nothing to lock here**.
+- **The sweep makes hitches, not the median.** 45 "a slow sweep" lines, 25-99 ms each, settle mostly 0, at most one
+  sweep in 1.5 s: under 3 % of the time, but each lands whole on one frame. The long parts are "trims under pressure"
+  (2-60 ms) and "idle copies of title memory" (14-78 ms), which was the recycled exact copies freed at once plus the
+  windows' table searched under its exclusive lock. `VICTORY_SWEEP_AHEAD` removes only the settle, and nothing upstream
+  moves these two off the thread, so `VICTORY_SWEEP_ASIDE=1` here does. The slow-sweep line now tells the two apart.
+- **The relative pressure rule would not have ended the pressure.** It enters at 1.9 GB free and leaves at 3.2; the
+  slow minutes had 1.0-2.5. It would have kept 21:36 to 21:43 out of it.
+- The views' and the texture queue's locks cost little: 89 ms and 14 ms in 5 s over all threads.
+
+What was done about it is in the table above and the presets of docs/ab-testing.md. For the median, the switches that
+touch the largest parts are ones ported before: `REFRESH_MIN`, `GPU_RO_SKIP` + `_GUARD`, `ASK_NEAR`, `CARD_SETS`,
+`CLEAN_WORDS`.
 
 ## The four "texture and memory settings on for everyone" (2f1fb79)
 
