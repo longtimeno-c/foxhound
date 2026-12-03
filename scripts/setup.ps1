@@ -568,7 +568,7 @@ try {
     else { Write-Warn "Windows reports no AVX2 on $cpuName; foxhound needs it."; $todo.Add('The CPU has no AVX2 (or Windows is too old to say)') }
 } catch { Write-Note "AVX2 could not be checked: $($_.Exception.Message)" }
 
-# RAM + page file. A fixed page file counts with its maximum; one Windows manages grows only as far as its drive's
+# RAM + page file, in whole GB as the launcher compares them (32 GB of RAM reads as 31.9). A fixed page file counts with its maximum; one Windows manages grows only as far as its drive's
 # free space and Windows' cap (3x RAM, at most an eighth of the drive) let it, as the launcher reckons.
 $ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
 $os = Get-CimInstance Win32_OperatingSystem
@@ -578,18 +578,28 @@ try { $files = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session
 $entries = @($files | Where-Object { $_ -and $_.Trim() } | ForEach-Object { , ($_.Trim() -split '\s+') })
 $managed = @($entries | Where-Object { $_[0].StartsWith('?') -or $_.Count -lt 3 -or ($_[1] -eq '0' -and $_[2] -eq '0') })
 $fixed = @($entries | Where-Object { -not ($_[0].StartsWith('?') -or $_.Count -lt 3 -or ($_[1] -eq '0' -and $_[2] -eq '0')) })
-$pageFix = "Start, type 'View advanced system settings', Performance: Settings, Advanced, Virtual memory: Change; untick 'Automatically manage', choose a drive with room, 'Custom size' with initial and maximum at least $([math]::Ceiling($neededGb - $ramGb) * 1024) MB, Set, then restart Windows"
-if ($entries.Count -eq 0) {
-    Write-Warn "No page file: Windows can give programs at most $limitGb GB, the game needs RAM + page file >= $neededGb GB."
+function Test-PageEnough([double]$gb) { [math]::Round($gb, [MidpointRounding]::AwayFromZero) -ge $neededGb }
+# The launcher's wording (launcher\PageFile.cs).
+function Write-PageWarn([double]$gb, [string]$sum) {
+    $whole = [math]::Round($gb, [MidpointRounding]::AwayFromZero)
+    Write-Warn "Page file: Windows can give programs at most $whole GB of memory on this PC: $sum. That is $($neededGb - $whole) GB under the $neededGb GB Foxhound asks for. This is a Windows setting, not a mistake in Foxhound's setup."
+    if ($whole -ge 49) { Write-Note 'What it means: the game can start and may run fine (the test PC used up to 49 GB while playing). If Windows runs out, the game closes with "Failed to allocate".' }
+    else { Write-Note 'What it means: the game can start, but it will probably close with "Failed to allocate" (the test PC used up to 49 GB while playing).' }
     Write-Fix $pageFix
-    $todo.Add("Set a page file of at least $([math]::Ceiling($neededGb - $ramGb)) GB")
+}
+$pageFix = "in the launcher press 'Check this PC', then 'Fix page file...' (it shows the change and asks first), and restart Windows. By hand: Start, type 'View advanced system settings', Performance: Settings, Advanced, Virtual memory: Change; untick 'Automatically manage', choose a drive with room, 'Custom size' with initial and maximum at least $([math]::Ceiling($neededGb - $ramGb) * 1024) MB, Set, then restart Windows"
+if ($entries.Count -eq 0) {
+    if (Test-PageEnough $ramGb) { Write-Ok "RAM $ramGb GB and no page file >= $neededGb GB" }
+    else {
+        Write-PageWarn $ramGb "$ramGb GB of RAM and no page file"
+        $todo.Add("Set a page file of at least $([math]::Ceiling($neededGb - $ramGb)) GB")
+    }
 } elseif ($managed.Count -eq 0) {
     $maxGb = [math]::Round((($fixed | ForEach-Object { [double]$_[2] }) | Measure-Object -Sum).Sum / 1024, 1)
     $where = ($fixed | ForEach-Object { "$($_[0]) $([math]::Round([double]$_[1] / 1024, 1))-$([math]::Round([double]$_[2] / 1024, 1)) GB" }) -join ', '
-    if ($ramGb + $maxGb -ge $neededGb) { Write-Ok "RAM $ramGb GB + fixed page file up to $maxGb GB ($where) >= $neededGb GB" }
+    if (Test-PageEnough ($ramGb + $maxGb)) { Write-Ok "RAM $ramGb GB + fixed page file up to $maxGb GB ($where) >= $neededGb GB" }
     else {
-        Write-Warn "RAM $ramGb GB + fixed page file up to $maxGb GB ($where) is under $neededGb GB; the game stops with 'Failed to allocate'."
-        Write-Fix $pageFix
+        Write-PageWarn ($ramGb + $maxGb) "$ramGb GB of RAM and a page file of at most $maxGb GB ($where)"
         $todo.Add("Grow the page file to at least $([math]::Ceiling($neededGb - $ramGb)) GB")
     }
 } else {
@@ -601,10 +611,9 @@ if ($entries.Count -eq 0) {
         if ($gb) { $free += $gb[0]; $cap += [math]::Min([math]::Max(3 * $ramGb, 4), $gb[1] / 8) }
     }
     $reach = [math]::Round($ramGb + [math]::Min($nowGb + $free, $cap), 1)
-    if ($reach -ge $neededGb) { Write-Ok "RAM $ramGb GB + a page file Windows manages, which can grow to about $reach GB in all (now $limitGb GB); a fixed size is safer" }
+    if (Test-PageEnough $reach) { Write-Ok "RAM $ramGb GB + a page file Windows manages, which can grow to about $reach GB in all (now $limitGb GB); a fixed size is safer" }
     else {
-        Write-Warn "Windows manages the page file, but RAM + page file can reach only about $reach GB, under $neededGb GB."
-        Write-Fix $pageFix
+        Write-PageWarn $reach "$ramGb GB of RAM and a page file that Windows manages and can grow to about $([math]::Round($reach - $ramGb, 1)) GB"
         $todo.Add("Set a fixed page file of at least $([math]::Ceiling($neededGb - $ramGb)) GB")
     }
 }

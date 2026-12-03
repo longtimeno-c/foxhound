@@ -42,7 +42,11 @@ Start
    Play first goes through a checklist of this PC and shows anything
    amiss: AVX2, the C++ runtime, free disk space, GPU scheduling, the
    driver, the page file, and the RAM free now (with the big programs to
-   close). "Check this PC" shows the whole list. "Safe settings" puts
+   close). Each warning says what it means for playing and how to fix it;
+   most of them do not stop you from playing. "Check this PC" shows the
+   whole list. If the page file (disk space Windows uses as extra memory)
+   is too small, "Fix page file..." there shows a larger one and sets it if
+   you agree; Windows then needs a restart. "Safe settings" puts
    every list back to its tested choice and clears the further switches;
    launcher.ini is copied to launcher-<time>.ini.bak first.
    - First time, and after an update of Foxhound: the title's shaders are

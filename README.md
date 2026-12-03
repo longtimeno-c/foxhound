@@ -136,10 +136,11 @@ copy's folder or .exe>` (see *Run*).
    DLL is needed.
 
    Before the game starts, **Play** goes through a checklist of this PC and shows anything amiss in one
-   window: AVX2, Microsoft's C++ runtime, free space on the game, cache and system drives, hardware-accelerated
+   window, each with what it means for playing and its fix, and says whether the game can be started anyway: AVX2, Microsoft's C++ runtime, free space on the game, cache and system drives, hardware-accelerated
    GPU scheduling (for Frame Generation), the graphics driver's age, the page file (RAM and page file at least
    52 GB, and whether it has a fixed size) and the RAM free now, naming the big programs to close (browsers,
-   Discord, a Rust build). **Check this PC** (top right) shows the whole list at any time. **Safe settings**
+   Discord, a Rust build). **Check this PC** (top right) shows the whole list at any time. **Fix page file...**
+   appears when the page file is too small (Troubleshooting 1). **Safe settings**
    puts every list back to its tested choice and clears the further switches, after copying `launcher.ini` to
    `launcher-<time>.ini.bak` beside it. `launcher.ini` may be edited while the launcher is open (by hand or by
    `scripts/ab-test.ps1`): Play reads the edit, uses it, says so in the status line and the run's log, and keeps
@@ -201,10 +202,22 @@ From playing on a 32 GB PC:
 ## Troubleshooting
 
 1. **"Failed to allocate ..." and the game stops**, often as the world loads: Windows ran out of committed memory.
-   Make RAM and page file together at least 52 GB: Start, type "View advanced system settings", Performance:
-   Settings, Advanced, Virtual memory: Change; untick "Automatically manage", then a custom size on a drive with
-   room whose maximum brings RAM and page file to 52 GB or more (20,480 MB with 32 GB of RAM); restart Windows.
-   The launcher's checklist and `scripts\setup.ps1 -Check` say what is set now.
+   Make RAM and page file together at least 52 GB: in the launcher press **Check this PC**, then **Fix page
+   file...**, and restart Windows. By hand: Start, type "View advanced system settings", Performance: Settings,
+   Advanced, Virtual memory: Change; untick "Automatically manage", then a custom size on a drive with room,
+   24,576 to 32,768 MB with 32 GB of RAM (20,480 MB is the least); restart Windows.
+
+   **What the warning "Page file" means.** The launcher and `scripts\setup.ps1 -Check` warn when RAM and page file
+   (disk space Windows uses as extra memory) come to less than 52 GB. It is a Windows setting, not a mistake in
+   Foxhound's setup, and the game can still be started. The test PC used up to 49 GB while playing: 1 to 3 GB under
+   the line may run fine, further under it the game will probably close with "Failed to allocate".
+
+   **Fix page file...** first shows the drive, the sizes now and after, and how to undo it; nothing changes before
+   you agree there and in Windows' own administrator prompt (for its "Registry Console Tool", which writes this one
+   setting). It picks a fixed size, 32 GB on a 32 GB PC, on an internal drive that keeps room for the caches, and
+   leaves other drives' page files alone. The settings before are saved as
+   `%LOCALAPPDATA%\foxhound\page-file-before-<time>.txt` with the steps to go back. The change counts after you
+   choose **Restart** (Shut down may not apply it); until then the check says that it waits for a restart.
 2. **DLSS and Frame Generation are greyed out:** the launcher does not know where NVIDIA's Streamline SDK is. Run
    `scripts\setup.ps1 -SkipBuild` or press **Download from NVIDIA...** in the launcher (both download and check it
    after you accept NVIDIA's licence), or point the
@@ -389,7 +402,8 @@ linked, and requests for them are closed without an answer.
   Windows 10 22H2.
 - **RAM and page file together at least 52 GB**, or a page file whose size Windows manages (the default). While
   the game runs the test PC commits about 48 GB in all; past Windows' limit the title stops ("Failed to
-  allocate ..."). The launcher's checklist warns before Play when the page file is off or too small, and says how to fix it.
+  allocate ..."). The launcher's checklist warns before Play when the page file is off or too small, and can fix it
+  (Troubleshooting 1).
 - An NVIDIA GeForce RTX GPU with a recent driver for DLSS (RTX 40 or later for Frame Generation, with
   hardware-accelerated GPU scheduling on). Any Direct3D 12 GPU with shader model 6.6 and mesh shaders runs the
   layer without DLSS.
