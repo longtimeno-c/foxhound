@@ -141,6 +141,7 @@ and measuring starts at its first frame line plus `--warmup`.
 | `neutral-alpha` | `VICTORY_NEUTRAL_ALPHA=127` | docs/upstream-083.md, upstream 710c7f3 (on there): leaves, fences and wires whose texture is not there yet are discarded by their alpha test, not drawn as gray or stippled sheets. A picture fix with no cost: look at foliage while driving |
 | `neutral-kinds` | the above, `VICTORY_NEUTRAL_ALL_KINDS=1`, `VICTORY_GONE_NEUTRAL=1` | docs/upstream-083.md, upstream f50668f (on there): 1D, 3D and cube textures that are not there yet read gray instead of black, and so does a slot whose memory was streamed out, which is also served first when it comes back. Look for black flashes in reflections and on surfaces you return to; the "gray stand-ins" line counts each |
 | `streaming-fixes` | the five texture fixes above together | docs/upstream-083.md: `partly-clamp`, `stale-apart`, `flip-requeue` and `neutral-kinds` at once, which is how upstream 0.8.3 runs. Test this first; split it only if something looks wrong |
+| `file-buffered` | `VICTORY_FILE_BUFFERED=1` | docs/upstream-083.md, upstream 9bdf3f9 (on there): the title's small unbuffered reads at loading served by the file cache. Compare the time from start to the world (not the frame times), and the "title ReadFile" lines' microseconds a call. Restart the PC or alternate the order: the second run finds the files cached either way |
 
 Every run also gets `VICTORY_BENCHMARK=1`, so every frame's time is logged. To add a preset, add one line to
 the `$presets` table at the top of `scripts\ab-test.ps1`.

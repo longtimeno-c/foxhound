@@ -202,6 +202,8 @@ $presets = [ordered]@{
     'neutral-kinds' = @{ VICTORY_NEUTRAL_ALPHA = '127'; VICTORY_NEUTRAL_ALL_KINDS = '1'; VICTORY_GONE_NEUTRAL = '1' }
     # docs/upstream-083.md: upstream's texture-streaming picture fixes together, as upstream 0.8.3 runs with them
     'streaming-fixes' = @{ VICTORY_PARTLY_CLAMP = '1'; VICTORY_STALE_TEXTURES = 'apart'; VICTORY_FLIP_REQUEUE = '1'; VICTORY_NEUTRAL_ALPHA = '127'; VICTORY_NEUTRAL_ALL_KINDS = '1'; VICTORY_GONE_NEUTRAL = '1' }
+    # docs/upstream-083.md (upstream 9bdf3f9): the title's read-only files read through Windows' file cache (loading time)
+    'file-buffered' = @{ VICTORY_FILE_BUFFERED = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
