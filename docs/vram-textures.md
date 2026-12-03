@@ -148,6 +148,23 @@ Not built, and why:
   preset (docs/ab-testing.md) already measures dropping the 660 MB of small ones.
 - **A larger view heap**: the driver refuses one (above).
 
+## The session of 21:27 (2026-12-02)
+
+VRAM was not what delayed textures. "No room" stood in 7 of 285 five-second windows, mostly at scene changes, when
+1.1-1.75 GB is kept back for render targets. A typical moment (21:46:35): 10,621 MB in use of a budget of 11,048:
+
+| What | MB |
+|---|---|
+| the title's textures | 4,321 |
+| render targets and their twins | 1,865 |
+| copies of buffers and windows (limit 2,023) | 1,657 |
+| not counted by the layer: DLSS, Frame Generation, pipelines, swap chain | 1,512 |
+| free space in texture blocks (128-3,600 over the session; "no room" does not count it as used) | 1,252 |
+
+The launcher's "VRAM limit" only lowers the budget the layer plans with (`VICTORY_VRAM_BUDGET_MB`); Auto is the most.
+The most comes back from Frame Generation off (about 1.4 GB), then from fewer small buffer copies (about 0.6 GB,
+preset `card-unset`). The slow load-in and the flicker of that session are in docs/texture-popin.md.
+
 ## Presets (scripts/ab-test.ps1)
 
 | Preset | Switches |

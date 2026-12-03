@@ -14,6 +14,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+pub(crate) mod hurry;
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -130,6 +132,9 @@ pub(crate) struct HostHeap {
     id: u64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    /// Texture slots written after this frame's texture pass
+    /// (`VICTORY_KEEP_SHOWN=3`: [`hurry`]).
+    hurry: hurry::Hurry,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
@@ -2799,6 +2804,7 @@ impl HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            hurry: hurry::Hurry::default(),
             heap,
             cpu,
             step,
@@ -5035,6 +5041,8 @@ impl HostHeap {
                 super::wait_for(texture, handle);
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // What the slot showed, if a texture ([`hurry`]).
+            let mut kin_shown = None;
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -5059,7 +5067,9 @@ impl HostHeap {
                 if is_texture_view(&old) {
                     let kept = kin.kept(keep_shown());
                     rewritten(kin, kept);
+                    kin_shown = Some(kin);
                     if kept {
+                        self.hurry_written(kin_shown, &view);
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
@@ -5111,6 +5121,9 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "fallback, waits" } else { "at once" });
+            }
+            if later {
+                self.hurry_written(kin_shown, &view);
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
@@ -6281,7 +6294,8 @@ fn kin(old: &View, new: &View) -> Kin {
 /// showing the one it shows until the new one is made and its upload has run
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
 /// texture; 1: one of the same kind in another place or size; 2: any of the
-/// same dimension.
+/// same dimension; 3: as 2, and the new one's upload does not wait for the next
+/// frame's texture pass ([`hurry`]).
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {

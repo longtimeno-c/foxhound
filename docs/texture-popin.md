@@ -9,7 +9,8 @@ of 02:01:37 (12 minutes of play). Both used the launcher's switches.
 In short: **the layer's own queue adds about 2 frames on average, and up to 45 frames (about 2 s) while a scene
 streams in.** Most of that comes from two limits in the pass over textures picked by index. Both are addressed
 below by switches. The title's own streaming (DirectStorage reads and BCPack unpacking) could not be timed from
-these logs: its summary line was at debug level. It is now an info line, so the next run gives those numbers.
+these logs: its summary line was at debug level. It is now an info line, and the session of 21:27 the same day gave
+those numbers: **while a scene loads, the game's drive is the limit** ("The session of 21:27" below).
 
 ## The path a texture's detail takes
 
@@ -92,8 +93,9 @@ worker-seconds, reads waiting) was a `debug!` line, and the launcher logs at `in
 - **BCPack.** About 200 million BCPack block references a minute while the world streams (06:19:45:
   94 M + 107 M). At 16 bytes a block that is about 50 MB/s of unpacked texture. ReVIctory measured one thread
   at 141-244 MB/s, so that is about a third of one worker.
-- **The disk.** It is not the limit. E: (the SATA SSD) read 0-100 MB/s, mostly under 10 MB/s, in the third
-  session's samples.
+- **The disk.** This note first said it was not the limit, because E: (the SATA SSD) read 0-100 MB/s, mostly under
+  10 MB/s, in the third session's samples. That was wrong: a drive can be fully busy at a few MB/s when the reads are
+  small ("The session of 21:27" below).
 - **The CPU.** It is busy: 10-11 of the 16 threads in the third session. The workers run below normal priority,
   so a read waits for a free core.
 - **Frame rate.** The title polls its status entries once a frame. In the stretches that stream it ran at 10-22
@@ -156,6 +158,91 @@ limit. Two changes:
 
 Turn it on only if the line shows the title asking in play: an asking at boot alone cannot hold detail back.
 
+## The session of 21:27 (2026-12-02): slow load-in and flicker, separately
+
+Log `foxhound-20261202-212754.log`, 25 minutes, with `KEEP_SHOWN=2`, `SHOW_AFTER=1`, `SHOW_NEW_LATER=1`,
+`UPLOAD_AHEAD=1`, `LOOKS_LAST=1`, DLSS Performance and Frame Generation. "Very poor textures and a lot of flicker.
+Every new scene looks awful, then loads in."
+
+### Slow load-in: the drive (proven)
+
+While the world loaded (21:31:49-21:32:59) 14-16 of the 16 DirectStorage workers were inside file reads at any
+moment. They completed 863-1,832 reads a second, so a read took 9-18 ms, and a request waited 0.6-2.1 s on average
+(6.4 s at most) for a worker. Unpacking used 0.05-1.6 workers, and no read waited for staging memory. The later
+scene changes look the same on a smaller scale (21:33:51, 21:39:42, 21:49:45, 21:52:26). Between them `queued_ms` was
+1-50 with 1-3 workers busy, and our own queue served a slot 0.3-1.3 frames after it was due.
+
+E: is a WD Green 240 GB, a SATA drive without memory of its own. Measured read-only over the title's own files, 16
+readers at random places (other work ran on the PC, so take the numbers as +-10 %):
+
+| Read size | Reads/s | MB/s | Average ms |
+|---|---|---|---|
+| 4 KiB | 470-500 | 2 | 32 |
+| 16 KiB | 430-440 | 7 | 36 |
+| 24 KiB | 409 | 10 | 39 |
+| 28 KiB | 3,823 | 110 | 4.2 |
+| 32 KiB | 3,450-3,500 | 115 | 4.5 |
+| 64 KiB | 2,200-2,240 | 145 | 7.1 |
+| 128 KiB | 1,620-1,640 | 213 | 9.8 |
+| 256 KiB | 700-740 | 184-193 | 22 |
+| 1 MiB, 4 readers | 281 | 295 | 14 |
+
+Reads through the file cache, with the random-access hint and past the cache gave the same speeds. The fall under
+28 KiB shows when small reads are most of them. Mixed with 64 KiB reads, 8 KiB ones cost nothing up to 85 % of the
+mix, 16 KiB ones halve it at 75 %, and 24 KiB ones cut it to a third:
+
+| Mix (the rest 64 KiB) | Reads/s as they are | The small ones widened to whole 32 KiB |
+|---|---|---|
+| 8 KiB, 20 % | 2,569 | 2,388 |
+| 8 KiB, 45 % | 3,187-3,316 | 2,652 |
+| 8 KiB, 95 % | 1,063 | 3,492 |
+| 16 KiB, 75 % | 1,558 | 3,193 |
+| 12 KiB, all | 467 | 3,590 |
+
+So `VICTORY_DSTORAGE_WIDEN_KB=32` can give 2-8 times the reads where small ones dominate, and costs 7-17 % where they
+don't. Which of the two the title's loads are is **not known**: the log had no read sizes. A request gave about
+60-75 KB after unpacking, so it read less than that from the file, and the drive gives 2,200 and more reads a second of
+64 KiB. 863-1,832 points to many small ones. The 10 s dstorage line now ends with `file_reads`: reads, MB and ms each, under 28 KiB / under 128 KiB /
+larger. The times count from a worker's start of the read, so with all workers busy they include the drive's queue.
+
+No switch makes this drive a fast one. The certain fix is another drive for the game's files: an NVMe drive, or a SATA
+one with memory of its own.
+
+### Flicker: slots written after the frame's pass (strongly supported, not proven by a picture)
+
+The pass that uploads picked textures runs once a frame, at the first list that needs the heap. A slot written after
+it shows something else until the next frame's. Over 20 minutes about 750,000 slots were shown late, 0.97-1.24 frames
+on average and 3 at most. Meanwhile 815,000 showed the gray texture. With `KEEP_SHOWN=2`, 176,000 went on showing an
+*unrelated* texture of the same dimension, and 459,000 one of the same kind from elsewhere. So 2 trades gray flashes
+for wrong-picture flashes. The upload itself takes only 1.0-2.2 ms. At 14-27 rendered fps one late frame lasts
+40-70 ms, and Frame Generation blends it into its neighbour.
+
+Other things in the same log that can flicker:
+
+- 308,000 slots made stale by a newer view of the same memory (`VICTORY_STALE_TEXTURES=apart`, docs/upstream-083.md).
+- 112 textures whose bytes changed after their upload (`VICTORY_RECHECK_SHOWN=1`, docs/vram-textures.md).
+- Frame Generation at 14-27 rendered fps: 458 "Frame rate over 100.00ms" warnings from Streamline, and 14 frames
+  without depth or motion tags between 21:48:21 and 21:51:11.
+
+Cleared: partial fills by `TEXTURE_NO_WAIT` (none), dropped draws, DLSS itself (no failures), DirectStorage writes
+under uploaded textures (none).
+
+**New:**
+
+- `VICTORY_KEEP_SHOWN=3` (after SandBar 77d3cbc3f by trustno1-coder): keeps what 2 keeps, and the next draw that picks
+  from the heap runs the pass again for slots written since, at most `VICTORY_HURRY_PASSES` (4) times a frame.
+- `VICTORY_TEXTURES_LAND_US=2000` (after ReVIctory 0a8f734c3 by zeex64): before a submission goes to the card, uploads
+  on their way are waited for, 2 ms a frame at most.
+
+Together a slot written before a draw is recorded should show its texture in the same frame. Cost: up to 2 ms of the
+sending thread, and the passes' time on the recording threads ("texture slots hurried" and "submissions that waited
+for textures" lines, every 1,000). A picture-level proof needs the diagnostics build: `VICTORY_POP_WATCH=<from>-<to>`
+(seconds) counts one-frame changes; compare `keep-shown-2` with `textures-land`.
+
+Looked at and left: ReVIctory's `VICTORY_SHOW_KNOWN` (needs its streamed-page stamps) and `VICTORY_TEXTURES_AT_ONCE`
+(needs its texture pass on a thread of its own); upstream #500 (a partial upload forgets the whole upload's
+fingerprint: right, but this log has no such uploads).
+
 ## The switches (all off by default)
 
 | Switch | What | Expected |
@@ -188,6 +275,9 @@ Not built:
 | `tex-burst` | `VICTORY_TEXTURE_BURST_MS=24` |
 | `popin` | both, plus `VICTORY_DSTORAGE_ORDER=oldest`, `VICTORY_DSTORAGE_WAKE=one`, `VICTORY_BCPACK_SIMD=1` |
 | `keep-shown-2` | `VICTORY_KEEP_SHOWN=2` (flicker: the old texture instead of gray while the new one uploads) |
+| `keep-shown-3` | `VICTORY_KEEP_SHOWN=3` |
+| `textures-land` | `VICTORY_KEEP_SHOWN=3`, `VICTORY_TEXTURES_LAND_US=2000` |
+| `dstorage-widen` | `VICTORY_DSTORAGE_WIDEN_KB=32` |
 | `ws-title` | `VICTORY_WORKING_SET=title` |
 
 Measure on a route that changes scene several times: a drive into a new area, a cutscene cut, a fast travel. Run

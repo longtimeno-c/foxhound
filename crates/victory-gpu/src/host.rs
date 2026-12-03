@@ -6917,6 +6917,7 @@ impl Host {
             card_steps::wait_recorded(&recorded);
         }
         split.part(15);
+        crate::texture::ahead::land();
         stage.next("sending: the lists");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -7550,6 +7551,7 @@ impl Host {
         crate::descriptor::make_waiting();
         split.part(15);
         let prepared = std::time::Instant::now();
+        crate::texture::ahead::land();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]

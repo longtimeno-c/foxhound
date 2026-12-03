@@ -386,6 +386,107 @@ impl Files {
             (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
         }
     }
+
+    /// [`Files::read_at`], a small read made a wide one ([`widen`]).
+    fn read_wide(&self, out: &mut [u8], offset: u64, wide: usize) -> std::io::Result<usize> {
+        let Some((from, len)) = widened(offset, out.len(), wide) else {
+            return self.read_at(out, offset);
+        };
+        thread_local! {
+            static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        BUFFER.with_borrow_mut(|buffer| {
+            if buffer.len() < len {
+                buffer.resize(len, 0);
+            }
+            let before = (offset - from) as usize;
+            // (Short only at the file's end, or with an error: then the read
+            // asked for is made as it is.)
+            match self.read_at(&mut buffer[..len], from) {
+                Ok(read) if read > before => {
+                    let n = (read - before).min(out.len());
+                    out[..n].copy_from_slice(&buffer[before..before + n]);
+                    Ok(n)
+                }
+                _ => self.read_at(out, offset),
+            }
+        })
+    }
+}
+
+/// `VICTORY_DSTORAGE_WIDEN_KB=<n>` (off; 32 is meant, 8 to 256 are taken): a
+/// read of the file smaller than `n` KiB reads the whole blocks of `n` KiB it
+/// lies in, and takes its part.
+///
+/// Some SATA drives without memory of their own answer small reads many times
+/// slower than larger ones when little else is asked of them. On the PC this was
+/// made on (a WD Green 240 GB, the title's own files, 16 readers at random
+/// places), reads of 4 to 24 KiB came 410 to 510 a second, whatever their number
+/// at once and past the file cache or through it; from 28 KiB up 3,400 to 3,800 a
+/// second. Mixed with large reads, small ones cost little until they are most of
+/// them: three in four of 24 KiB, 1,020 reads a second. A loading scene of
+/// 2026-12-02 ran 860 to 1,830 reads a second with all 16 workers inside reads.
+/// Where small reads are fewer than half, widening costs about a sixth
+/// (docs/texture-popin.md). A drive with memory of its own gains nothing.
+fn widen() -> usize {
+    static WIDEN: OnceLock<usize> = OnceLock::new();
+    *WIDEN.get_or_init(|| {
+        let kb = widen_kb(std::env::var("VICTORY_DSTORAGE_WIDEN_KB").ok().as_deref());
+        if kb > 0 {
+            tracing::info!(kb, "dstorage: smaller reads of files read whole blocks of so many KiB (VICTORY_DSTORAGE_WIDEN_KB)");
+        }
+        kb << 10
+    })
+}
+
+/// [`widen`]'s KiB: a power of two, 0 for off.
+fn widen_kb(asked: Option<&str>) -> usize {
+    match asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(kb @ 8..=256) if kb.is_power_of_two() => kb,
+        _ => 0,
+    }
+}
+
+/// The blocks of `wide` bytes (a power of two) that a read of `len` bytes at
+/// `offset` lies in: where they start and how long they are. `None`: it is
+/// read as it is.
+fn widened(offset: u64, len: usize, wide: usize) -> Option<(u64, usize)> {
+    if wide == 0 || len == 0 || len >= wide {
+        return None;
+    }
+    let mask = wide as u64 - 1;
+    let from = offset & !mask;
+    let to = offset.checked_add(len as u64 + mask)? & !mask;
+    Some((from, (to - from) as usize))
+}
+
+/// Since the last summary ([`Lanes::count`]), reads of files by their size
+/// (under 28 KiB, under 128 KiB, larger): how many, their bytes, the
+/// nanoseconds they took.
+static READS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// Notes a read of `len` bytes in [`READS`].
+fn note_read(len: usize, nanos: u64) {
+    let class = match len {
+        0..0x7000 => 0,
+        0x7000..0x2_0000 => 1,
+        _ => 2,
+    };
+    for (count, n) in READS[class].iter().zip([1, len as u64, nanos]) {
+        count.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// `small / middle / large: reads, MB, ms each` of [`READS`], which start anew.
+fn reads_text() -> String {
+    let classes: Vec<String> = READS
+        .iter()
+        .map(|class| {
+            let [reads, bytes, nanos] = class.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64);
+            format!("{reads:.0} of {:.1} MB at {:.1} ms", bytes / 1e6, nanos / 1e6 / reads.max(1.0))
+        })
+        .collect();
+    classes.join(" / ")
 }
 
 /// A number for this thread: 0 for the first that asks, and so on.
@@ -1014,6 +1115,7 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                file_reads = format_args!("under 28 KiB / under 128 / larger: {}", reads_text()),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -1850,7 +1952,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        let error = match files.read_at(&mut out[done..], request.offset + done as u64) {
+        let error = match files.read_wide(&mut out[done..], request.offset + done as u64, widen()) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => {
                 done += n;
@@ -1877,7 +1979,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         tries += 1;
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
-    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let took = started.elapsed().as_nanos() as u64;
+    READING.fetch_add(took, Ordering::Relaxed);
+    note_read(out.len(), took);
     result
 }
 
@@ -2286,6 +2390,43 @@ mod tests {
         assert_eq!(result(array, 1), S_OK);
         assert_eq!(buffers[2], contents[100..116]);
         assert_eq!(buffers[3], contents[..16]);
+    }
+
+    #[test]
+    fn small_reads_are_widened_to_whole_blocks() {
+        assert_eq!(widen_kb(None), 0);
+        assert_eq!(widen_kb(Some("0")), 0);
+        assert_eq!(widen_kb(Some("30")), 0, "not a power of two");
+        assert_eq!(widen_kb(Some(" 32 ")), 32);
+        assert_eq!(widen_kb(Some("512")), 0);
+        let kb = 1u64 << 10;
+        let wide = 32 << 10;
+        assert_eq!(widened(5 * kb, 100, 0), None, "off");
+        assert_eq!(widened(5 * kb, 0, wide), None);
+        assert_eq!(widened(5 * kb, wide, wide), None, "large enough");
+        assert_eq!(widened(5 * kb, 100, wide), Some((0, wide)));
+        assert_eq!(widened(64 * kb, 4096, wide), Some((64 * kb, wide)));
+        // Over a block's end: both blocks.
+        assert_eq!(widened(31 * kb, 2048, wide), Some((0, 2 * wide)));
+        assert_eq!(widened(u64::MAX - 10, 5, wide), None);
+
+        // The bytes are the same, in the middle, over a block's end, at the
+        // file's end and past it, by every way of reading.
+        let plain = pattern(100_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, &plain).unwrap();
+        for io in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
+            let files = Files::open_for_test(path.to_str().unwrap(), io);
+            for (offset, len) in [(0usize, 10usize), (5_000, 4096), (32_000, 3_000), (65_536, 20_000), (99_000, 1_000), (99_990, 4_000)] {
+                let mut out = vec![0; len];
+                let n = files.read_wide(&mut out, offset as u64, wide).unwrap();
+                assert_eq!(n, len.min(plain.len() - offset), "{io:?} {offset} {len}");
+                assert_eq!(out[..n], plain[offset..offset + n], "{io:?} {offset} {len}");
+            }
+            let mut out = [0; 16];
+            assert_eq!(files.read_wide(&mut out, 200_000, wide).unwrap_or(0), 0, "{io:?}: past the end");
+        }
     }
 
     #[test]

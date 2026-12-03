@@ -145,8 +145,78 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
+    *OUT.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
     QUEUE.1.notify_one();
+}
+
+/// Jobs sent whose slots do not show their texture yet ([`finish`] to its end).
+static OUT: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// `VICTORY_TEXTURES_LAND_US=<n>` (0, off; 2000 is meant): before a submission
+/// is handed to the card, the uploads on their way are waited for, `n`
+/// microseconds a frame at most in all. After ReVIctory 0a8f734c3 (zeex64),
+/// where it is 1000 and on.
+///
+/// The passes ask for uploads while the lists are recorded, and one takes about
+/// 2 ms from the asking; the slots whose upload is still on its way as the lists
+/// that read them run show the gray texture or another one for that frame, and
+/// the right one in the next: flicker while a scene streams in. The wait is the
+/// sending thread's with `VICTORY_SUBMIT_SPLIT=1`.
+fn land_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURES_LAND_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(20_000)
+    })
+}
+
+/// Microseconds of a frame's `most` that are left at `frame`, after `spent` of
+/// frame `of`.
+fn land_left(most: u64, frame: u64, of: u64, spent: u64) -> u64 {
+    if frame == of { most.saturating_sub(spent) } else { most }
+}
+
+/// See [`land_us`].
+pub(crate) fn land() {
+    let most = land_us();
+    if most > 0 {
+        land_for(most, crate::frame::current());
+    }
+}
+
+fn land_for(most: u64, frame: u64) {
+    /// The frame, what of its time is spent; since the start: submissions that
+    /// waited, microseconds, those by whose end everything was there.
+    static WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    let out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    let left = land_left(most, frame, WAITED[0].load(Relaxed), WAITED[1].load(Relaxed));
+    if *out == 0 || left == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let span = crate::timeline::span("a submission waits for textures on their way");
+    let (out, _) = OUT
+        .1
+        .wait_timeout_while(out, std::time::Duration::from_micros(left), |out| *out > 0)
+        .unwrap_or_else(|e| e.into_inner());
+    let there = *out == 0;
+    drop(out);
+    span.end();
+    let took = began.elapsed().as_micros() as u64;
+    if WAITED[0].swap(frame, Relaxed) == frame {
+        WAITED[1].fetch_add(took, Relaxed);
+    } else {
+        WAITED[1].store(took, Relaxed);
+    }
+    let n = WAITED[2].fetch_add(1, Relaxed) + 1;
+    let all = WAITED[3].fetch_add(took, Relaxed) + took;
+    let whole = WAITED[4].fetch_add(u64::from(there), Relaxed) + u64::from(there);
+    if n == 1 || n.is_multiple_of(1000) {
+        tracing::info!(
+            "submissions that waited for textures on their way (VICTORY_TEXTURES_LAND_US={most} a frame), since the start: {n}, {:.2} ms each, {whole} of them until all were there",
+            all as f64 / n as f64 / 1e3
+        );
+    }
 }
 
 /// Waits until every upload currently on its way here has finished copying
@@ -347,6 +417,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
         LANDED.notify_all();
     }
     crate::descriptor::host::flip_now();
+    // (Only now do the slots show them: [`land`].)
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    *out = out.saturating_sub(jobs.len());
+    if *out == 0 {
+        OUT.1.notify_all();
+    }
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
@@ -363,6 +439,15 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame's submissions share one wait, and a wait ends with the last job.
+    #[test]
+    fn the_submissions_of_a_frame_share_one_wait() {
+        assert_eq!(land_left(1_000, 7, 6, 900), 1_000);
+        assert_eq!(land_left(1_000, 7, 7, 900), 100);
+        assert_eq!(land_left(1_000, 7, 7, 1_300), 0);
+        assert_eq!(land_left(0, 7, 6, 0), 0);
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the

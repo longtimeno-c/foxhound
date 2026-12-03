@@ -154,6 +154,10 @@ $presets = [ordered]@{
     'popin'         = @{ VICTORY_LOOKS_LAST = '1'; VICTORY_TEXTURE_BURST_MS = '24'; VICTORY_DSTORAGE_ORDER = 'oldest'; VICTORY_DSTORAGE_WAKE = 'one'; VICTORY_BCPACK_SIMD = '1' }
     # docs/texture-popin.md: a slot keeps its old texture of the same dimension, not gray, while the new one uploads (flicker)
     'keep-shown-2'  = @{ VICTORY_KEEP_SHOWN = '2' }
+    # docs/texture-popin.md, 'The session of 21:27': flicker while a scene streams in, and the drive's small reads.
+    'keep-shown-3'  = @{ VICTORY_KEEP_SHOWN = '3' }
+    'textures-land' = @{ VICTORY_KEEP_SHOWN = '3'; VICTORY_TEXTURES_LAND_US = '2000' }
+    'dstorage-widen' = @{ VICTORY_DSTORAGE_WIDEN_KB = '32' }
     # docs/texture-popin.md: the title told its own heaps as its memory use, not the process's commit
     'ws-title'      = @{ VICTORY_WORKING_SET = 'title' }
     # docs/cpu3.md: a submission's write-watch asking made on 4 threads, a run of pages to each
