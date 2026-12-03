@@ -285,10 +285,20 @@ namespace Foxhound
             Judging();
             Planning();
             Applying();
+            LoadingPreview.Checks(Is);
+            string game = "", own = "", shot = null;
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--render" && i + 1 < args.Length) { Render(args[i + 1]); PressThrough(); }
                 if (args[i] == "--this-pc") ThisPc();
+                // The loading screen (LoadingPreview.cs).
+                if (args[i] == "--game" && i + 1 < args.Length) game = args[i + 1];
+                if (args[i] == "--own" && i + 1 < args.Length) own = args[i + 1];
+                if (args[i] == "--shot" && i + 1 < args.Length) shot = args[i + 1];
+                if (args[i] == "--loading" && i + 1 < args.Length) LoadingPreview.Render(args[i + 1], false);
+                if (args[i] == "--loading-quick" && i + 1 < args.Length) LoadingPreview.Render(args[i + 1], true);
+                if (args[i] == "--loading-show") LoadingPreview.Show(game, own, false, shot);
+                if (args[i] == "--loading-cost") LoadingPreview.Show(game, own, true, shot);
             }
             Console.WriteLine(passed + " checks passed, " + failed + " failed");
             return failed == 0 ? 0 : 1;

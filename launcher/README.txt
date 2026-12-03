@@ -33,6 +33,9 @@ Start
    pipelines are kept (several GB). The default is on drive C:; choose a
    folder on another drive if C: is short of room. They are made again
    there on the next start.
+   "Loading picture" (optional): your own picture (PNG, JPEG or BMP) for the
+   loading screen. Without one it shows the splash picture from your game
+   folder (read from there, never copied), or one Foxhound draws.
 4. Choose your settings and press Play.
    "Recommended settings" (top right) checks this PC: graphics card and
    its memory, monitor resolution and refresh rate, RAM, processor threads

@@ -1359,59 +1359,6 @@ namespace Foxhound
         }
     }
 
-    class LoadingForm : ScaledForm
-    {
-        readonly Label stage, detail;
-        readonly ProgressBar bar;
-        readonly Button skip;
-        public event Action Cancelled, Skipped;
-
-        public LoadingForm()
-        {
-            Text = "Foxhound";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false; MinimizeBox = false; ControlBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Theme.Back;
-            AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(560, 256);
-            Label head = Theme.Label("Getting ready", Theme.Head, Theme.Text);
-            head.Location = new Point(24, 18);
-            stage = Theme.Label("", Theme.Body, Theme.Text);
-            stage.Location = new Point(26, 66);
-            bar = new ProgressBar();
-            bar.Location = new Point(26, 94); bar.Size = new Size(508, 14);
-            bar.Style = ProgressBarStyle.Marquee; bar.MarqueeAnimationSpeed = 25;
-            detail = new Label();
-            detail.Font = Theme.Small; detail.ForeColor = Theme.Dim;
-            detail.Location = new Point(26, 114); detail.Size = new Size(508, 86);
-            Button cancel = Theme.Button("Cancel", false);
-            cancel.Location = new Point(444, 206); cancel.Width = 90;
-            cancel.Click += delegate { if (Cancelled != null) Cancelled(); };
-            skip = Theme.Button("Skip: compile while playing", false);
-            skip.Location = new Point(236, 206); skip.Width = 198;
-            skip.Visible = false;
-            skip.Click += delegate { skip.Enabled = false; if (Skipped != null) Skipped(); };
-            Controls.AddRange(new Control[] { head, stage, bar, detail, skip, cancel });
-        }
-
-        // done < 0 or total <= 0: no known end (the bar runs to and fro).
-        // The pipelines can be left to the run (it compiles what is missing while playing).
-        public void CanSkip(bool can) { skip.Visible = can; skip.Enabled = can; }
-
-        public void Show_(string stageText, string detailText, int done, int total)
-        {
-            stage.Text = stageText;
-            detail.Text = detailText;
-            if (total > 0 && done >= 0)
-            {
-                bar.Style = ProgressBarStyle.Continuous;
-                bar.Maximum = total; bar.Value = Math.Min(done, total);
-            }
-            else bar.Style = ProgressBarStyle.Marquee;
-        }
-    }
-
     // The settings while playing (F1).
     // The keyboard and mouse controls: %LOCALAPPDATA%\foxhound\controls.txt. The game reads it
     // (VICTORY_CONTROLS_FILE) when it starts and again within half a second of every change.
@@ -1735,8 +1682,8 @@ namespace Foxhound
         readonly Store store = Store.Load();
         readonly Card card = Card.Detect();
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
-        readonly TextBox gameBox, streamlineBox, cacheBox, extraBox;
-        readonly Button slDownload;
+        readonly TextBox gameBox, streamlineBox, cacheBox, pictureBox, extraBox;
+        readonly Button slDownload, pictureClear;
         readonly int slBoxWidth;
         readonly Label status;
         readonly OptionsPanel panel;
@@ -1746,7 +1693,7 @@ namespace Foxhound
         MenuForm menu;
         Process game;          // the running title
         Process tool;          // a preparing tool
-        volatile bool cancelled;
+        volatile bool cancelled, skipped;
         StreamWriter log;
         string logPath = "";
         string iniNote;        // an outside edit of launcher.ini picked up at Play, for the run's log
@@ -1801,6 +1748,13 @@ namespace Foxhound
             Controls.Add(slDownload);
             y += 34;
             cacheBox = PathRow("Cache folder", x, y, w, PickCache);
+            y += 34;
+            // The loading screen's picture (launcher\LoadingArt.cs).
+            pictureBox = PathRow("Loading picture", x, y, w, PickPicture);
+            pictureClear = Theme.Button("Clear", false);
+            pictureClear.Location = new Point(x + w - 88 - 8 - 72, y - 1); pictureClear.Size = new Size(72, 28);
+            pictureClear.Click += delegate { store.Set("loading_picture", ""); store.Save(); ShowPaths(); };
+            Controls.Add(pictureClear);
             y += 42;
             if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
             if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
@@ -1960,6 +1914,10 @@ namespace Foxhound
             streamlineBox.Width = sl.Length == 0 ? slBoxWidth - 192 : slBoxWidth;
             string cache = Settings.CacheDir(store);
             cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
+            string picture = store.Get("loading_picture", "");
+            pictureBox.Text = picture.Length > 0 ? picture : "(the game folder's own, or Foxhound's)";
+            pictureClear.Visible = picture.Length > 0;
+            pictureBox.Width = picture.Length > 0 ? slBoxWidth - 80 : slBoxWidth;
         }
 
         void FirstStart()
@@ -2064,6 +2022,29 @@ namespace Foxhound
             }
         }
 
+        // The player's own picture for the loading screen: only its path is kept, and it is read from there each time.
+        void PickPicture()
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "A picture for the loading screen";
+                d.Filter = "Pictures (PNG, JPEG, BMP)|*.png;*.jpg;*.jpeg;*.bmp";
+                string now = store.Get("loading_picture", "");
+                try { if (now.Length > 0) d.InitialDirectory = Path.GetDirectoryName(now); } catch (ArgumentException) { }
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                string why;
+                using (Bitmap b = LoadingArt.Load(d.FileName, out why))
+                    if (b == null)
+                    {
+                        MessageBox.Show(this, "This picture cannot be used.\n\n" + why, "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                store.Set("loading_picture", d.FileName);
+                store.Save();
+                ShowPaths();
+            }
+        }
+
         void PickStreamline()
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
@@ -2146,9 +2127,11 @@ namespace Foxhound
             env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(exe);
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
             cancelled = false;
-            loading = new LoadingForm();
-            loading.Skipped += delegate { EndProcess(tool); };
-            loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); };
+            skipped = false;
+            loading = new LoadingForm(Screen.FromControl(this).WorkingArea, store.Get("loading_picture", ""), Path.GetDirectoryName(exe), fetchD3d12, !prepareOnly);
+            // (Ended beside the window, which stays alive meanwhile.)
+            loading.Skipped += delegate { skipped = true; EndBeside(tool); };
+            loading.Cancelled += delegate { cancelled = true; EndBeside(tool); EndBeside(game); };
             loading.Show();
             Hide();
             Thread t = new Thread(delegate() { Prepare(exe, console, env, fetchD3d12); });
@@ -2162,9 +2145,24 @@ namespace Foxhound
             catch (InvalidOperationException) { }
         }
 
-        void Stage(string stage, string detail, int done, int total)
+        // (Any thread.) What the loading screen shows: the step, its name in plain words, the count, what it means
+        // for the player, and how far it is (no known end: done -1) with the seconds left (not to be told: -1).
+        void Stage(int step, string headline, string count, string note, int done, int total, double left)
         {
-            Ui(delegate { if (loading != null) loading.Show_(stage, detail, done, total); });
+            LoadingForm f = loading;
+            if (f != null) f.Report(step, headline, count, note, done, total, left);
+        }
+
+        void CanSkip(bool can)
+        {
+            LoadingForm f = loading;
+            if (f != null) f.CanSkip(can);
+        }
+
+        // The seconds left at the rate so far; -1 until there is enough to tell it from.
+        static double SecondsLeft(double spent, int done, int total)
+        {
+            return done > 0 && spent >= 8 && done <= total ? spent * (total - done) / done : -1;
         }
 
         // An unattended preparation has no launcher window to return to on failure.
@@ -2185,7 +2183,7 @@ namespace Foxhound
                 Directory.CreateDirectory(Store.LogDir);
                 if (fetchD3d12)
                 {
-                    Stage("Fetching Microsoft's Direct3D 12 runtime", "Windows 10 needs it: about 20 MB from nuget.org, once.", -1, 0);
+                    Stage(LoadingForm.Runtime, "Fetching Microsoft's Direct3D 12 runtime", "About 20 MB from nuget.org", "Windows 10 needs it, once.", -1, 0, -1);
                     int got = RunTool("get-d3d12", env, Path.Combine(Store.LogDir, "get-d3d12.log"), delegate(string line) { });
                     if (cancelled) { PrepareFailed("Cancelled.", 1); return; }
                     if (got != 0 || D3d12Check.Missing(here)) { PrepareFailed("Microsoft's Direct3D 12 runtime could not be fetched (see get-d3d12.log under Logs).", got == 0 ? 1 : got); return; }
@@ -2209,16 +2207,19 @@ namespace Foxhound
                 {
                     int total = 0;
                     int.TryParse(store.Get("shader_total", "0"), out total);
-                    // The supported build has 25,758 (before a first pass has counted them here).
-                    if (total == 0) total = 25758;
+                    // The supported build has 25,758 (before a first pass has counted them here: no time left is told from it).
+                    bool counted = total > 0;
+                    if (!counted) total = 25758;
                     int last = 0;
-                    Stage("Translating the title's shaders", "Once per version of Foxhound and set of switches: a few minutes.", -1, 0);
+                    const string shaderHead = "Translating the game's shaders", shaderNote = "Once per version of Foxhound and set of switches: 2 to 5 minutes. Later starts skip this.";
+                    Stage(LoadingForm.Shaders, shaderHead, "Reading the game's files", shaderNote, -1, 0, -1);
                     int code = RunTool("shaders \"" + Path.GetDirectoryName(exe) + "\"", toolEnv, prepLog, delegate(string line)
                     {
                         Match m = Regex.Match(line, @"^(\d+) shaders in the cache");
                         if (!m.Success) return;
                         last = int.Parse(m.Groups[1].Value);
-                        Stage("Translating the title's shaders", string.Format("{0:N0} shaders done, {1:0} s. Once per version of Foxhound and set of switches.", last, (DateTime.Now - began).TotalSeconds), last, total);
+                        Stage(LoadingForm.Shaders, shaderHead, string.Format(last > total ? "{0:N0} shaders" : counted ? "{0:N0} of {1:N0} shaders" : "{0:N0} of about {1:N0} shaders", last, total), shaderNote,
+                            last, total, counted ? SecondsLeft((DateTime.Now - began).TotalSeconds, last, total) : -1);
                     });
                     if (cancelled) { PrepareFailed("Cancelled.", 1); return; }
                     if (code != 0) { PrepareFailed("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?", code); return; }
@@ -2233,9 +2234,11 @@ namespace Foxhound
                 string warmArgs = warmup == "used" ? "warm --used" : (warmup == "300" || warmup == "120") ? "warm --seconds " + warmup : "warm";
                 string limitText = warmup == "used" ? " Only those earlier sessions drew with (setting Pipeline warm-up)."
                     : warmup == "all" ? "" : string.Format(" At most {0} minutes now, the rest on later starts (setting Pipeline warm-up).", int.Parse(warmup) / 60);
-                Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of Foxhound or of the graphics driver." + limitText, -1, 0);
+                const string warmHead = "Compiling shaders for your graphics card";
+                const string kept = " Skip or Cancel loses nothing: the next start goes on from here.";
+                Stage(LoadingForm.Pipelines, warmHead, "Reading the list of pipelines", "Seconds when little is new; much longer the first time and after an update of Foxhound or of the graphics driver." + limitText, -1, 0, -1);
                 int known = -1;
-                Ui(delegate { if (loading != null) loading.CanSkip(true); });
+                CanSkip(true);
                 int warmCode = RunTool(warmArgs, toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known, (\d+) made before .*; (\d+) to make");
@@ -2244,21 +2247,21 @@ namespace Foxhound
                         known = int.Parse(k.Groups[1].Value);
                         int toMake = int.Parse(k.Groups[3].Value);
                         if (toMake > 0)
-                            Stage("Compiling pipelines", string.Format("{0:N0} to compile of {1:N0} known ({2:N0} made before). Estimating the time...", toMake, known, int.Parse(k.Groups[2].Value)) + limitText, 0, toMake);
+                            Stage(LoadingForm.Pipelines, warmHead, string.Format("0 of {0:N0} pipelines", toMake), string.Format("{0:N0} of the {1:N0} known were made before.", int.Parse(k.Groups[2].Value), known) + kept + limitText, 0, toMake, -1);
+                        began = DateTime.Now;
                         return;
                     }
                     Match m = Regex.Match(line, @"^(\d+) of (\d+), ");
                     if (!m.Success) return;
                     int done = int.Parse(m.Groups[1].Value), all = int.Parse(m.Groups[2].Value);
                     double spent = (DateTime.Now - began).TotalSeconds;
-                    double left = done > 0 ? spent * (all - done) / done : 0;
-                    if (warmup == "300" || warmup == "120") left = Math.Min(left, Math.Max(0, int.Parse(warmup) - spent));
-                    string rest = left >= 90 ? string.Format("about {0:0} minutes left", left / 60) : string.Format("about {0:0} s left", left);
-                    string rate = spent > 0 ? string.Format(", {0:0} a second", done / spent) : "";
-                    string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; what is made is kept, the next start goes on from here, and the rest is compiled as scenes need them, with a slow picture at first." : "";
-                    Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}{2}, {3}.", done, all, rate, rest) + slow + limitText, done, all);
+                    double left = SecondsLeft(spent, done, all);
+                    if (left >= 0 && (warmup == "300" || warmup == "120")) left = Math.Min(left, Math.Max(0, int.Parse(warmup) - spent));
+                    string note = left >= 600 ? "The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; what is made is kept, the next start goes on from here, and the rest is compiled as scenes need them, with a slow picture at first."
+                        : "Made once, then quick at every start, until Foxhound or the graphics driver is updated." + kept;
+                    Stage(LoadingForm.Pipelines, warmHead, string.Format("{0:N0} of {1:N0} pipelines", done, all), note + limitText, done, all, left);
                 });
-                Ui(delegate { if (loading != null) loading.CanSkip(false); });
+                CanSkip(false);
                 if (cancelled) { PrepareFailed("Cancelled.", 1); return; }
                 if (prepareOnly)
                 {
@@ -2266,9 +2269,9 @@ namespace Foxhound
                     Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
                     return;
                 }
-                Stage("Starting the title", known == 0
-                    ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead, if the game is quit with Alt+F4 or F1's Quit (not ended in the Task Manager). F1 while playing: settings."
-                    : "The window appears in about half a minute. F1 while playing: settings, restart, quit. Alt+F4 quits.", -1, 0);
+                Stage(LoadingForm.Starting, "Starting the game", "Its window appears in about half a minute", known == 0
+                    ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. The next start compiles them here, ahead, if the game is quit with Alt+F4 or F1's Quit (not ended in the Task Manager). F1 while playing: settings."
+                    : "F1 while playing: settings, restart, quit. Alt+F4 quits.", -1, 0, -1);
                 Ui(delegate { Start(exe, console, env); });
             }
             catch (Exception e)
@@ -2307,6 +2310,8 @@ namespace Foxhound
                     if (e.Data == null) return;
                     lock (gate) { w.WriteLine(e.Data); }
                     line(e.Data);
+                    LoadingForm f = loading;
+                    if (f != null) f.Line(e.Data);
                 };
                 p.OutputDataReceived += on;
                 p.ErrorDataReceived += on;
@@ -2314,6 +2319,8 @@ namespace Foxhound
                 p.Start();
                 KillOnClose.Add(p);
                 tool = p;
+                // (Asked for between two tools, when there was none to end.)
+                if (cancelled || skipped) EndProcess(p);
                 p.BeginOutputReadLine(); p.BeginErrorReadLine();
                 p.WaitForExit();
                 tool = null;
@@ -2321,6 +2328,11 @@ namespace Foxhound
                 if (code != 0) w.WriteLine("victory.exe exited with code " + code);
                 return code;
             }
+        }
+
+        static void EndBeside(Process p)
+        {
+            if (p != null) ThreadPool.QueueUserWorkItem(delegate { EndProcess(p); });
         }
 
         // Ends a tool or the game. The processes `victory warm` starts end by themselves at their

@@ -148,7 +148,10 @@ copy's folder or .exe>` (see *Run*).
 
 3. Behind a loading screen the launcher translates the title's shaders (2 to 5 minutes, once per version of
    foxhound) and compiles the pipelines earlier runs asked for (seconds; minutes after an update of foxhound or
-   of the graphics driver). Then the game starts.
+   of the graphics driver). Then the game starts. The screen's picture is yours if you choose one ("Loading
+   picture"; PNG, JPEG or BMP), else the splash picture in your own game folder, read from there each time and
+   never copied, else one foxhound draws. It can be dragged and minimised; its motion follows Windows' "Animation
+   effects" setting. `scripts	est-launcher.ps1 -ShowLoading` plays it through without the game.
 4. While playing, **F1** opens the settings. Each one says whether it takes effect "at once" or "after restart";
    "Restart the game" and "Quit the game" are in the same menu.
 5. **Chapters** (bottom row) plays a chapter from your own library of saves: put a chapter's whole save folders

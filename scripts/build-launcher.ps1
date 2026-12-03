@@ -21,7 +21,7 @@ $ico = Join-Path $out 'foxhound.ico'
 if ($LASTEXITCODE -ne 0) { throw 'the icon tool did not compile' }
 & $makeIcon $ico
 if ($LASTEXITCODE -ne 0) { throw 'the icon was not written' }
-& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" "-win32icon:$ico" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll (Join-Path $repo 'launcher\Launcher.cs') (Join-Path $repo 'launcher\Streamline.cs') (Join-Path $repo 'launcher\PageFile.cs') (Join-Path $repo 'launcher\CheckDialog.cs') $mark
+& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" "-win32icon:$ico" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll (Join-Path $repo 'launcher\Launcher.cs') (Join-Path $repo 'launcher\Streamline.cs') (Join-Path $repo 'launcher\PageFile.cs') (Join-Path $repo 'launcher\CheckDialog.cs') (Join-Path $repo 'launcher\Loading.cs') (Join-Path $repo 'launcher\LoadingArt.cs') $mark
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
 if ($Package) {
