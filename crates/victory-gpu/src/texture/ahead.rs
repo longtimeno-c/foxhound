@@ -238,6 +238,11 @@ pub(crate) fn drain() -> usize {
     waiting
 }
 
+/// Whether the first upload of `copy` is on its way here.
+pub(crate) fn on_its_way(copy: &HostTexture) -> bool {
+    copy.ahead.load(Relaxed) == PENDING
+}
+
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {

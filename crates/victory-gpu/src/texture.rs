@@ -726,6 +726,85 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// Whether what a list copied into a texture on the card stays, whatever
+/// uploads of that texture were asked for before the copy was known of
+/// (`VICTORY_COPIED_KEEP=1`; off by default: an upload may come after the
+/// copy; counted either way, [`PreludeUpload::copied_over`]).
+///
+/// The title bakes a character's clothes and skin once, on the card, and copies
+/// the result into a block-compressed texture. Title memory behind that texture
+/// holds whatever lay there before, so an upload after the copy covers the bake
+/// with another texture's blocks: coloured squares that stay for the scene.
+/// [`upload_from`] knows of a copy as soon as it is translated
+/// ([`HOST_WRITTEN`]), but lists are translated side by side (`VICTORY_THIN`)
+/// and submitted in the title's order: a list translated before the copy's and
+/// submitted after it carries its upload along (decided at its submission with
+/// `VICTORY_PRELUDE_UPLOADS=1`), and one on the copy queue
+/// (`VICTORY_UPLOAD_AHEAD=1`) is tied to no list. With the switch the first kind
+/// is left out, and the second is waited for before the copy's list is written
+/// on, so that the copy comes last. An upload the copy's own list asked for (what
+/// the copy does not cover) is made as before. Whether this is the cause of the
+/// blocks seen on one character's trousers (docs/texture-popin.md) is not known:
+/// the warnings say if such uploads happen at all.
+fn copied_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPIED_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: uploads that came after another list's copy into their
+/// texture ([`PreludeUpload::copied_over`]); copies into a texture whose first
+/// upload was still on its way on the copy queue ([`copied_into`]).
+static COPIED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Tells `list` from every other (never 0): the host's list itself, as a
+/// [`HostList`] is moved between its recording and its submission. (One
+/// recorded again has the same mark, and its upload of a texture it copied into
+/// before counts as its own: made as before, if [`HOST_WRITTEN`] let it be.)
+pub(crate) fn list_mark(list: &HostList) -> u64 {
+    windows::core::Interface::as_raw(&list.list) as u64
+}
+
+/// Whether the list `by` that first copied into a texture (0: none) is another
+/// than `list`, whose turn it is.
+fn copied_before(by: u64, list: u64) -> bool {
+    by != 0 && by != list
+}
+
+/// `list` is about to record a copy on the card into title texture `resource`,
+/// whose host texture is `texture`. To be called before [`host_written`] and
+/// before anything of that copy is recorded.
+pub(crate) fn copied_into(list: &HostList, resource: This, texture: &ID3D12Resource) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !title_written(texture) {
+        return;
+    }
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return;
+    };
+    if !host_wrote(resource as usize) {
+        if ahead::on_its_way(&copy) {
+            let n = COPIED[1].fetch_add(1, Relaxed) + 1;
+            if n <= 32 || n.is_power_of_two() {
+                tracing::warn!(
+                    copies = n,
+                    resource = format_args!("{:#x}", resource as usize),
+                    frame = crate::frame::current(),
+                    waited_for = copied_keep(),
+                    "a list copies into a texture on the card whose first upload is still on its way on the copy queue (VICTORY_COPIED_KEEP=1 waits for that first)"
+                );
+            }
+        }
+        if copied_keep() {
+            ahead::listed(&copy);
+        }
+    }
+    // Noted when the list is submitted, in its place among the others.
+    let mark = list_mark(list);
+    list.defer_host(move || {
+        let _ = copy.copied_by.compare_exchange(0, mark, Relaxed, Relaxed);
+    });
+}
+
 /// Whether `resource`'s host copy takes its contents from title memory:
 /// a texture the host GPU does not render to or write.
 pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
@@ -963,7 +1042,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand });
+        list.defer_prelude_upload(PreludeUpload { resource: resource as usize, staging, copy, on_demand });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1073,6 +1152,7 @@ fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::ato
 /// prefill, which this tree does not have.)
 #[derive(Clone)]
 pub(crate) struct PreludeUpload {
+    resource: usize,
     staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     on_demand: Option<crate::resource::OnDemand>,
@@ -1082,6 +1162,36 @@ impl PreludeUpload {
     /// The staging buffer, for the submission's check (`Step::Texture`).
     pub(crate) fn staging(&self) -> Arc<Staging> {
         self.staging.clone()
+    }
+
+    /// On the submitting thread, for the list marked `list` ([`list_mark`]):
+    /// whether its upload is left out as a list submitted before it copied
+    /// into the texture on the card ([`copied_keep`]). Counted either way.
+    pub(crate) fn copied_over(&self, list: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (What the upload would put there, if it is to be made at all.)
+        if !copied_before(self.copy.copied_by.load(Relaxed), list)
+            || (self.staging.uploaded.load(Relaxed) && !self.staging.dirty.load(Relaxed))
+        {
+            return false;
+        }
+        let n = COPIED[0].fetch_add(1, Relaxed) + 1;
+        if n <= 32 || n.is_power_of_two() {
+            // SAFETY: a live texture.
+            let d = unsafe { self.copy.texture.GetDesc() };
+            tracing::warn!(
+                uploads = n,
+                resource = format_args!("{:#x}", self.resource),
+                frame = crate::frame::current(),
+                first_upload = !self.staging.uploaded.load(Relaxed),
+                left_out = copied_keep(),
+                "an upload of title memory comes after a list's copy into the same texture on the card, and would put other bytes over what the copy made ({}x{} format {}; VICTORY_COPIED_KEEP=1 leaves it out)",
+                d.Width,
+                d.Height,
+                d.Format.0
+            );
+        }
+        copied_keep()
     }
 
     /// On the submitting thread, once the check that refreshes the staging
@@ -2038,21 +2148,6 @@ fn is_ready(filled: bool, same_copy: bool, from: u32, first: u32, on_demand: boo
     filled && same_copy && from <= first && !on_demand
 }
 
-#[cfg(test)]
-mod ready_tests {
-    use super::is_ready;
-
-    #[test]
-    fn a_texture_is_ready_when_its_own_copy_was_filled_from_the_level_viewed() {
-        assert!(is_ready(true, true, 0, 0, false));
-        assert!(is_ready(true, true, 1, 3, false));
-        assert!(!is_ready(false, true, 0, 0, false), "no list uploaded it");
-        assert!(!is_ready(true, false, 0, 0, false), "a host copy made since");
-        assert!(!is_ready(true, true, 2, 1, false), "a level the view shows is not held");
-        assert!(!is_ready(true, true, 0, 0, true), "levels on demand");
-    }
-}
-
 /// Whether the levels from `first` on of `resource`'s host copy were filled
 /// from the bytes title memory holds now: an upload would bring nothing new.
 /// (Of 787 repeated uploads of a frame that streams 398 were equal in every
@@ -2607,6 +2702,15 @@ mod prelude_upload_tests {
         assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
     }
 
+    /// Only an upload of another list than the one that copied first is one
+    /// too late.
+    #[test]
+    fn an_upload_comes_after_another_lists_copy_only() {
+        assert!(!super::copied_before(0, 5), "nothing copied into it");
+        assert!(!super::copied_before(5, 5), "the copy's own list fills what the copy leaves");
+        assert!(super::copied_before(7, 5));
+    }
+
     /// A ring of three buffers written in turn (a video's) never shows a
     /// picture older than the one its buffer holds, a held picture
     /// included.
@@ -2948,5 +3052,20 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::is_ready;
+
+    #[test]
+    fn a_texture_is_ready_when_its_own_copy_was_filled_from_the_level_viewed() {
+        assert!(is_ready(true, true, 0, 0, false));
+        assert!(is_ready(true, true, 1, 3, false));
+        assert!(!is_ready(false, true, 0, 0, false), "no list uploaded it");
+        assert!(!is_ready(true, false, 0, 0, false), "a host copy made since");
+        assert!(!is_ready(true, true, 2, 1, false), "a level the view shows is not held");
+        assert!(!is_ready(true, true, 0, 0, true), "levels on demand");
     }
 }

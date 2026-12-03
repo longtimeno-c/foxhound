@@ -1119,6 +1119,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
+            crate::texture::copied_into(list, dst, to);
             crate::texture::host_written(dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1301,6 +1302,8 @@ extern "system" fn copy_texture_region(
             Ok("title") => 1,
             _ => 2,
         });
+        // (Ahead of the zeros: an upload on its way to it runs before them.)
+        crate::texture::copied_into(list, dst.resource, to);
         if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {

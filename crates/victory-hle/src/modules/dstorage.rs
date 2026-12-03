@@ -1772,7 +1772,11 @@ fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -
     }
     into_destination(request, size, |out| match tables {
         Some(tables) => {
-            let decode = if bcpack_simd() { bcpack::decode_simd } else { bcpack::decode };
+            let decode = match bcpack_decoder() {
+                Decoder::Default => bcpack::decode,
+                Decoder::Simd => bcpack::decode_simd,
+                Decoder::Both => decode_both,
+            };
             decode(bc, &source, out, tables)
                 .map(|()| out.len())
                 .map_err(|e| fail(INVALID_DATA, &e.to_string()))
@@ -1869,6 +1873,14 @@ fn sample(bc: u8, size: usize, source: &[u8]) {
     }
 }
 
+/// Which decoder BCPack streams are unpacked with ([`bcpack_decoder`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decoder {
+    Default,
+    Simd,
+    Both,
+}
+
 /// `VICTORY_BCPACK_SIMD=1`: BCPack streams are unpacked by the decoder that
 /// steps the 16 lanes of a round at once with AVX2 and makes the blocks 64 at
 /// a time (`bcpack::decode_simd`; the same bytes, byte-checked against the
@@ -1879,15 +1891,67 @@ fn sample(bc: u8, size: usize, source: &[u8]) {
 /// 149. It frees the streaming workers, which share the processors with the
 /// frame's threads while a scene streams in; it is not on the submitting
 /// thread. Without AVX2 the new decoder's scalar steps run.
-fn bcpack_simd() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_BCPACK_SIMD").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::info!("dstorage: BCPack unpacked 16 lanes at a time (VICTORY_BCPACK_SIMD=1)");
+///
+/// `VICTORY_BCPACK_SIMD=check`: every stream is unpacked by both, the title
+/// gets the default decoder's bytes, and a difference is logged (the tests
+/// compare them on made-up streams, not on the title's own). Slower than
+/// either: for finding out whether coloured blocks in a texture are the
+/// decoder's.
+fn bcpack_decoder() -> Decoder {
+    static WHICH: OnceLock<Decoder> = OnceLock::new();
+    *WHICH.get_or_init(|| {
+        let which = decoder_named(std::env::var("VICTORY_BCPACK_SIMD").ok().as_deref());
+        match which {
+            Decoder::Default => {}
+            Decoder::Simd => tracing::info!("dstorage: BCPack unpacked 16 lanes at a time (VICTORY_BCPACK_SIMD=1)"),
+            Decoder::Both => tracing::info!(
+                "dstorage: BCPack unpacked by both decoders and compared, the default one's bytes used (VICTORY_BCPACK_SIMD=check)"
+            ),
         }
-        on
+        which
     })
+}
+
+fn decoder_named(value: Option<&str>) -> Decoder {
+    match value.map(str::trim) {
+        Some("1") => Decoder::Simd,
+        Some("check") => Decoder::Both,
+        _ => Decoder::Default,
+    }
+}
+
+/// See [`bcpack_decoder`]: `bcpack::decode`'s result, with a warning if
+/// `bcpack::decode_simd` makes other bytes of the stream.
+fn decode_both(bc: u8, source: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), bcpack::Error> {
+    /// Streams compared, and those that differed, since the start.
+    static COMPARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    // Before `out` is written: the destination may be where the source lies.
+    let mut other = vec![0; out.len()];
+    let others = bcpack::decode_simd(bc, source, &mut other, tables);
+    let result = bcpack::decode(bc, source, out, tables);
+    let n = COMPARED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if others.is_ok() != result.is_ok() || (result.is_ok() && other != *out) {
+        let differed = COMPARED[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if differed <= 64 || differed.is_power_of_two() {
+            tracing::warn!(
+                bc,
+                source_bytes = source.len(),
+                bytes = out.len(),
+                first_different = out.iter().zip(&other).position(|(a, b)| a != b),
+                default_decoder_ok = result.is_ok(),
+                simd_decoder_ok = others.is_ok(),
+                differed,
+                "dstorage: the two BCPack decoders make different bytes of a stream"
+            );
+        }
+    }
+    if n.is_power_of_two() {
+        tracing::info!(
+            "dstorage: BCPack streams unpacked by both decoders (VICTORY_BCPACK_SIMD=check), since the start: {n}, {} of them different",
+            COMPARED[1].load(Ordering::Relaxed)
+        );
+    }
+    result
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If

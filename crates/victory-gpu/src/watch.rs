@@ -3182,6 +3182,58 @@ pub fn writing(at: usize, len: usize) {
     }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+    told_elsewhere(at, len);
+}
+
+/// Whether a write of the runtime's into title memory (a file read, a
+/// DirectStorage request to an address) is told to the texture pass at every
+/// address the title shows the written pages at (`VICTORY_WRITES_ELSEWHERE=1`;
+/// off by default: at the address written alone). What shaders wrote is told at
+/// all of them already ([`landed_beside`]). All 167 textures picked by index that
+/// were found changed with nothing to tell of it in the session of 2026-12-03
+/// had pages shown at other addresses: such a texture keeps its old bytes until
+/// a look again finds it (4, 16, 56, 176 and 576 frames after its upload, 48 KiB
+/// of it each), and for good after the last. Writes of the title's own code there
+/// are still found by those looks alone.
+fn writes_elsewhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITES_ELSEWHERE").is_some_and(|v| v == "1"))
+}
+
+/// See [`writes_elsewhere`].
+fn told_elsewhere(at: usize, len: usize) {
+    if !writes_elsewhere() || len == 0 {
+        return;
+    }
+    /// Writes with pages shown elsewhere, and those places, since the start.
+    static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    use std::sync::atomic::Ordering::Relaxed;
+    let end = at.saturating_add(len);
+    let mut places = 0;
+    for (page, others) in crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, end) {
+        let Some((from, bytes)) = within_page(page, at, end) else { continue };
+        for other in others {
+            crate::descriptor::host::remapped(other + from, bytes);
+            places += 1;
+        }
+    }
+    if places == 0 {
+        return;
+    }
+    let n = TOLD[0].fetch_add(1, Relaxed) + 1;
+    let all = TOLD[1].fetch_add(places, Relaxed) + places;
+    if n.is_power_of_two() {
+        tracing::info!(
+            "writes of the runtime's into pages the title shows at other addresses too, since the start: {n}, told at {all} other places (VICTORY_WRITES_ELSEWHERE=1)"
+        );
+    }
+}
+
+/// The part of the 64 KiB page at `page` that `[at, end)` covers: from which
+/// byte of it, and how many. `None`: no part.
+fn within_page(page: usize, at: usize, end: usize) -> Option<(usize, usize)> {
+    let (from, to) = (at.max(page), end.min(page + BLOCK));
+    (from < to).then(|| (from - page, to - from))
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -3214,6 +3266,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
+    told_elsewhere(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
 }
 
@@ -6433,5 +6486,21 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+}
+
+#[cfg(test)]
+mod told_elsewhere_tests {
+    use super::{BLOCK, within_page};
+
+    /// Only the bytes written are told of at the other address, not the small
+    /// textures packed beside them.
+    #[test]
+    fn the_part_of_a_page_a_write_covers() {
+        let page = 8 * BLOCK;
+        assert_eq!(within_page(page, page + 4096, page + 8192), Some((4096, 4096)));
+        assert_eq!(within_page(page, page - BLOCK, page + 2 * BLOCK), Some((0, BLOCK)));
+        assert_eq!(within_page(page, page + BLOCK - 16, page + BLOCK + 16), Some((BLOCK - 16, 16)));
+        assert_eq!(within_page(page, page + BLOCK, page + BLOCK + 16), None);
     }
 }

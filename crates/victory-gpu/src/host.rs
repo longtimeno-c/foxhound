@@ -9474,8 +9474,10 @@ impl HostList {
             return Vec::new();
         }
         batch.refresh_textures();
+        let list = crate::texture::list_mark(self);
         waiting
             .into_iter()
+            .filter(|upload| !upload.copied_over(list))
             .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
             .collect()
     }

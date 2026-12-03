@@ -291,6 +291,55 @@ with `SHOW_READY` (preset `textures-prompt`).
 `VICTORY_SHOW_AFTER=0` would also test the late slots without a new build, but it is there against losses of the
 device (page faults in textures shown while they were made), so don't.
 
+### The clip of 11:12: two faults, neither of them shimmer
+
+A clip of the same run (11:12:41-11:13:28, about 20 fps, a dock seen through binoculars) shows two faults. Only
+selected frames were looked at, and no fix below has been compiled or run yet.
+
+**A. Foliage gone for one frame** (11:12:55). Trees at the left vanish for exactly one recorded frame and the bright
+background shows; the frames 50 ms before and after are normal.
+
+| Candidate | For | Against |
+|---|---|---|
+| the gray stand-in, cut out by its alpha (best supported, not proven) | `VICTORY_NEUTRAL_ALPHA=127` was on: an alpha test at a half discards such a surface, so leaves vanish rather than turn gray. A slot shown late is wrong for one frame, then right. 4,610 and 4,060 slots were given gray in the two 5 s around it, with 610 and 3,332 textures uploaded: in the first, most hid textures on the card already | nothing ties one of those slots to these trees; about 40 a frame go gray all the time and most are probably seen by no shader |
+| a draw left out | would look the same | the log's only drops then are those left out on purpose, 0 for a pipeline being made. These are averages of 5 s: a single draw would not show |
+| a level of detail or instance data wrong for a frame | would look the same; the camera was panning | no counter speaks for it. `GPU_RO_GUARD` checked 2,566 ranges and never tripped |
+
+To tell them apart in the installed build: take `VICTORY_NEUTRAL_ALPHA=127` out (the stand-in's alpha is then 128 and
+passes a test at a half) and pan over the same trees. **Gray or stippled sheets for a frame:** the stand-in. **Still a
+hole:** a draw, or its data. The fix if it is the stand-in is `VICTORY_SHOW_READY=1` (preset `show-ready`), with
+`KEEP_SHOWN=3` and `TEXTURES_LAND_US` for slots whose upload is still on its way (`textures-prompt`).
+`VICTORY_POP_WATCH` finds such frames by itself, but only in a diagnostics build.
+
+**B. Coloured blocks on one character's trousers, for as long as they were looked at.** They stick to the cloth, denim
+shows between them, and the other clothes are right. So the texture's bytes are wrong, not late.
+
+| Candidate | For | Against |
+|---|---|---|
+| title memory uploaded over a baked texture (best supported, not proven) | The title bakes clothes on the card and copies the result into a block-compressed texture, whose title memory holds other textures' bytes. An upload after that copy leaves exactly this, for good. The code allows it: lists are translated side by side (`THIN`), so one translated before the copy was known of and submitted after it carries an upload of the old bytes (`PRELUDE_UPLOADS`), and one on the copy queue waits for no list (`UPLOAD_AHEAD`). Bakes ran at 11:12:32-34, as the scene began, and at 11:12:45 and :47. Others describe blocks of coloured noise baked into clothes in some launches only (issues #17 and #362) | nothing counted it in this build. `THIN_BAKE=2`, which is on, closes the race of the bake's *sources*, not this one of its result |
+| a source of the bake was wrong | at 11:12:32 one bake of 13 sources found 4 slots showing another view, the most of any bake | they were brought up to date before the bake, and no source failed in the whole run |
+| title memory written unnoticed | all 167 textures found changed "with nothing to tell of it" had pages shown at other addresses. Writes of the runtime's are told at one address only. One of 352,256 bytes was found changed 14 times from 11:12:34 to 11:12:50. After the fifth look again nothing finds a change | whether one of them is the trousers is not known; those found were uploaded again |
+| the AVX2 BCPack decoder (`BCPACK_SIMD=1`) | a wrong block decodes to such colours; it was compared with the default decoder on made-up streams only | would hit the same textures in every run, and many of them |
+| `STALE_TEXTURES=apart`, `PARTLY_CLAMP=1`, `TEXTURE_NO_WAIT=1` | change which bytes a slot shows | 222 textures clamped in the whole run, no fill of one in part. `apart` left 45,036 slots alone that the default rule makes stale, but only where the newer view does not lie over them |
+
+To tell them apart in the installed build, one step at a time, at the same scene:
+
+1. Start it again with nothing changed. The same trousers again point to the decoder, a format or the shader; clean
+   ones to a race, and then every test below needs several launches (3 in 18 were bad in issue #17).
+2. If the same: without `VICTORY_BCPACK_SIMD`.
+3. If not the same: `VICTORY_THIN=0` (slow) translates lists at the title's calls and closes the race of the first row.
+   Cheaper and nearly as telling: without `VICTORY_PRELUDE_UPLOADS` and `VICTORY_UPLOAD_AHEAD`.
+4. `VICTORY_RECHECK_SHOWN=1` for the third row: blocks that go away after up to 400 frames were a change found late.
+
+What the new code adds (all off by default):
+
+- `VICTORY_COPIED_KEEP=1`: an upload of a texture another list copied into before is left out, and a copy waits for an
+  upload on the copy queue. Every build warns when either case comes up ("an upload of title memory comes after ...",
+  "a list copies into a texture on the card whose first upload is still on its way"). **No such line in a run with the
+  blocks clears this candidate.**
+- `VICTORY_WRITES_ELSEWHERE=1`: the runtime's writes are told at every address that shows the pages.
+- `VICTORY_BCPACK_SIMD=check`: both decoders, compared; the title gets the default one's bytes.
+
 ### The drive: what can be done in software
 
 Ranked by what is expected for E:, with no spare RAM. Only the first was measured, and only by the benchmark above.
@@ -352,6 +401,9 @@ Not built:
 | `dstorage-widen` | `VICTORY_DSTORAGE_WIDEN_KB=32` |
 | `dstorage-join` | `VICTORY_DSTORAGE_JOIN_KB=128`, `VICTORY_DSTORAGE_WIDEN_KB=32` |
 | `show-ready` | `VICTORY_SHOW_READY=1` |
+| `copied-keep` | `VICTORY_COPIED_KEEP=1` |
+| `writes-elsewhere` | `VICTORY_WRITES_ELSEWHERE=1` |
+| `bcpack-check` | `VICTORY_BCPACK_SIMD=check` |
 | `textures-prompt` | `VICTORY_SHOW_READY=1`, `VICTORY_KEEP_SHOWN=3`, `VICTORY_TEXTURES_LAND_US=2000` |
 | `ws-title` | `VICTORY_WORKING_SET=title` |
 

@@ -1281,6 +1281,9 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
+    /// The first submitted list that copied into it on the card
+    /// (`crate::texture::copied_into`); 0: none.
+    pub(crate) copied_by: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -2823,6 +2826,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            copied_by: Default::default(),
             flags,
         }
     }
@@ -2848,6 +2852,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
+            copied_by: Default::default(),
             flags,
         }
     }

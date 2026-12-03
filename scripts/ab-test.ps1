@@ -160,6 +160,9 @@ $presets = [ordered]@{
     'dstorage-widen' = @{ VICTORY_DSTORAGE_WIDEN_KB = '32' }
     'dstorage-join' = @{ VICTORY_DSTORAGE_JOIN_KB = '128'; VICTORY_DSTORAGE_WIDEN_KB = '32' }
     'show-ready'    = @{ VICTORY_SHOW_READY = '1' }
+    'copied-keep'   = @{ VICTORY_COPIED_KEEP = '1' }
+    'writes-elsewhere' = @{ VICTORY_WRITES_ELSEWHERE = '1' }
+    'bcpack-check'  = @{ VICTORY_BCPACK_SIMD = 'check' }
     'textures-prompt' = @{ VICTORY_SHOW_READY = '1'; VICTORY_KEEP_SHOWN = '3'; VICTORY_TEXTURES_LAND_US = '2000' }
     # docs/texture-popin.md: the title told its own heaps as its memory use, not the process's commit
     'ws-title'      = @{ VICTORY_WORKING_SET = 'title' }
