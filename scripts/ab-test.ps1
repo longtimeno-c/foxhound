@@ -194,6 +194,8 @@ $presets = [ordered]@{
     'partly-clamp'  = @{ VICTORY_PARTLY_CLAMP = '1' }
     # docs/upstream-083.md (upstream 6cc71c6): small textures packed in one 4 KiB block no longer make each other's slots null (a picture fix)
     'stale-apart'   = @{ VICTORY_STALE_TEXTURES = 'apart' }
+    # docs/upstream-083.md (upstream 771655c): a slot whose memory was away the moment its upload ended goes back into the texture queue (a picture fix)
+    'flip-requeue'  = @{ VICTORY_FLIP_REQUEUE = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

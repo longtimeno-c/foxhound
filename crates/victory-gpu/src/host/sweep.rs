@@ -215,8 +215,9 @@ pub(super) fn line() {
     );
     tracing::info!(
         "slots with a newer view written beside theirs in one 4 KiB block, not over it, since the start: {} (made stale, unless \
-         VICTORY_STALE_TEXTURES=apart)",
-        crate::descriptor::host::STALE_LEFT.load(Ordering::Relaxed)
+         VICTORY_STALE_TEXTURES=apart); slots whose memory was away when their upload had run: {} (back in the texture queue with          VICTORY_FLIP_REQUEUE=1)",
+        crate::descriptor::host::STALE_LEFT.load(Ordering::Relaxed),
+        crate::descriptor::host::FLIP_AWAY.load(Ordering::Relaxed)
     );
     if crate::resource::partly_clamp() {
         tracing::info!(
