@@ -164,6 +164,10 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// The slots [`HostHeap::texture_slot_gone`] gave up as streamed out
+    /// (shown a gray stand-in), until their memory is noted as mapped again:
+    /// then they go first in the queue ([`HostHeap::texture_slots_remapped`]).
+    gone_slots: Mutex<std::collections::HashSet<u32>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -432,116 +436,230 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
-/// A 1x1 gray texture, in the place of one that is not there yet.
-fn neutral() -> Option<&'static ID3D12Resource> {
-    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
-        .get_or_init(|| {
-            let host = host()?;
-            let device = &host.device;
-            let (from, data) = host.upload_buffer(256)?;
-            // SAFETY: the buffer's mapping; plain creation and recording,
-            // waited for before what it names goes.
-            unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
-                let mut made: Option<ID3D12Resource> = None;
-                device
-                    .CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                        D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                            Width: 1,
-                            Height: 1,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            ..Default::default()
-                        },
-                        D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut made,
-                    )
-                    .ok()?;
-                let made = made?;
-                let queue: ID3D12CommandQueue = device
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
-                    .ok()?;
-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
-                let list: ID3D12GraphicsCommandList =
-                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&made),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: 0,
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        Width: 1,
-                        Height: 1,
-                        Depth: 1,
-                        RowPitch: 256,
-                    },
-                };
-                let source = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&from),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
-                list.Close().ok()?;
-                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
-                queue.Signal(&fence, 1).ok()?;
-                // (Without an event: this waits.)
-                fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
-                Some(made)
-            }
-        })
-        .as_ref()
+/// The kinds of texture a gray stand-in is made for, in the place of one
+/// that is not there yet ([`neutral_of`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Neutral {
+    /// 1x1, for 2D views and arrays.
+    Flat,
+    /// 1 texel wide, for 1D views and arrays.
+    Line,
+    /// 1x1x1, for 3D views.
+    Volume,
+    /// 1x1 with six faces, for cube views and cube arrays.
+    Cube,
 }
 
-/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
-/// view is a 2D texture's or an array's; else a null one of its kind.
+/// Whether 1D, 3D and cube views get a gray stand-in of their kind too, not
+/// a null view (`VICTORY_NEUTRAL_ALL_KINDS=1`; off by default: only 2D views
+/// and arrays). A null view reads as zeros, so a cube or a volume a material
+/// samples while its texture is not there yet (waiting, unmade, let go) reads
+/// black where a 2D one already reads gray. Which black patches this accounts
+/// for is not attributed; [`NEUTRAL_KINDS`] counts the slots. (Upstream
+/// f50668f, readmet3xt-lab, where it is on; after VIctory-NVIDIA b4c33f1b by
+/// mikey, GPL-3.0.)
+pub(crate) fn neutral_all_kinds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NEUTRAL_ALL_KINDS").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: slots shown a gray stand-in by [`neutral_for`], by kind
+/// ([`Neutral`]: 2D, 1D, 3D, cube).
+pub(crate) static NEUTRAL_KINDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The gray stand-ins' alpha: `VICTORY_NEUTRAL_ALPHA`, 0 to 255; unset 128, the
+/// same as the colour. With 127 a surface cut out by alpha at a half (leaves,
+/// fences, wires) is discarded while its texture is not there, not drawn as a
+/// gray or stippled sheet. (Upstream 710c7f3, readmet3xt-lab, where 127 is the
+/// default; after VIctory-Belobug-AMD 803a301c by eikkapine, GPL-3.0.)
+fn neutral_alpha(setting: Option<&str>) -> u8 {
+    setting.and_then(|v| v.trim().parse().ok()).unwrap_or(0x80)
+}
+
+/// The gray stand-in texture of `kind`, made once: colour 0x80 and
+/// [`neutral_alpha`].
+fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
+    static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
+    TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
+}
+
+/// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
+/// R8G8B8A8, every face of a cube filled.
+fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
+    let (dimension, depth_or_array) = match kind {
+        Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
+        Neutral::Line => (D3D12_RESOURCE_DIMENSION_TEXTURE1D, 1),
+        Neutral::Volume => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1),
+        Neutral::Cube => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6),
+    };
+    let host = host()?;
+    let device = &host.device;
+    let (from, data) = host.upload_buffer(256)?;
+    // SAFETY: the buffer's mapping; plain creation and recording, waited
+    // for before what it names goes.
+    unsafe {
+        // (Colour 0x80: the middle, for colour, normal and material textures alike.)
+        let alpha = neutral_alpha(std::env::var("VICTORY_NEUTRAL_ALPHA").ok().as_deref());
+        for pixel in std::slice::from_raw_parts_mut(data, 256).chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0x80, 0x80, 0x80, alpha]);
+        }
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: dimension,
+                    Width: 1,
+                    Height: 1,
+                    DepthOrArraySize: depth_or_array,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&from),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        // Every face of a cube from the same texel (a volume: its one slice).
+        let subresources = if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(depth_or_array) };
+        for sub in 0..subresources {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&made),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        }
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        queue.Signal(&fence, 1).ok()?;
+        // (Without an event: this waits.)
+        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+        if kind != Neutral::Flat {
+            tracing::info!("textures: gray stand-in made for {kind:?} views (VICTORY_NEUTRAL_ALL_KINDS=1)");
+        }
+        Some(made)
+    }
+}
+
+/// Makes the descriptor of a gray stand-in ([`neutral_of`]) for a slot of
+/// `view` at `at`, if the view is a 2D texture's or an array's (with
+/// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
+/// that kind); else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    const TEXTURE1D: u32 = 2;
+    const TEXTURE1D_ARRAY: u32 = 3;
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
+    const TEXTURE3D: u32 = 8;
+    const TEXTURECUBE: u32 = 9;
+    const TEXTURECUBE_ARRAY: u32 = 10;
     let dimension = match view {
         View::Shader(_, Some(desc)) => desc[1],
         View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
         _ => 0,
     };
-    let desc = match dimension {
-        TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
-            },
-        },
-        TEXTURE2D_ARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
-            },
-        },
+    let all = neutral_all_kinds();
+    let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: anonymous,
+    };
+    let (kind, desc) = match dimension {
+        TEXTURE2D => (
+            Neutral::Flat,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE2D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            ),
+        ),
+        TEXTURE2D_ARRAY => (
+            Neutral::Flat,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+                },
+            ),
+        ),
+        TEXTURE1D if all => (
+            Neutral::Line,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE1D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() } },
+            ),
+        ),
+        TEXTURE1D_ARRAY if all => (
+            Neutral::Line,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+                },
+            ),
+        ),
+        TEXTURE3D if all => (
+            Neutral::Volume,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURE3D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } },
+            ),
+        ),
+        TEXTURECUBE if all => (
+            Neutral::Cube,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURECUBE,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() } },
+            ),
+        ),
+        TEXTURECUBE_ARRAY if all => (
+            Neutral::Cube,
+            srv(
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MipLevels: 1, NumCubes: 1, ..Default::default() },
+                },
+            ),
+        ),
         _ => {
             null_for(view, at);
             return None;
         }
     };
-    let (Some(texture), Some(host)) = (neutral(), host()) else {
+    let (Some(texture), Some(host)) = (neutral_of(kind), host()) else {
         null_for(view, at);
         return None;
     };
-    // SAFETY: a slot of our heap, a live texture.
+    // SAFETY: a slot of our heap, a live texture of the view's kind.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    NEUTRAL_KINDS[kind as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(texture.clone())
 }
 
@@ -621,7 +739,7 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
 /// Deferred slot flips recorded into an open or not-yet-submitted command
 /// list (`HostHeap::flip`), tracked so a one-shot decoration bake draw can
-/// promote them out of the `neutral()` gray stand-in before sampling them.
+/// promote them out of the `neutral_of` gray stand-in before sampling them.
 pub(crate) struct PendingListFlip {
     id: u64,
     pub(crate) origin: (usize, u64),
@@ -1039,6 +1157,25 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the start: slots given up as streamed out that were shown a gray
+/// stand-in instead of the fallback of a slot taken back
+/// ([`HostHeap::texture_slot_gone`]), and of them those put first in the
+/// queue when their memory was noted as mapped again
+/// ([`HostHeap::texture_slots_remapped`]).
+pub(crate) static GONE_NEUTRAL: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a slot given up as streamed out shows a gray stand-in of its kind
+/// and goes first in the queue when its memory comes back
+/// (`VICTORY_GONE_NEUTRAL=1`; off by default: the fallback of a slot taken
+/// back, a null view, and its place among the others). A null view reads
+/// black: surfaces the title streamed out for a moment stay black until the
+/// pass gets to their slots again. (Upstream f50668f, readmet3xt-lab, where it
+/// is on; after VIctory-NVIDIA 5b6d24c7 by tikD1337, GPL-3.0.)
+fn gone_neutral_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GONE_NEUTRAL").is_some_and(|v| v == "1"))
+}
+
 /// Since the start, slots with a newer view beside theirs in one block and not over it, counted at
 /// each such write: left alone under [`Rule::Apart`], made stale under [`Rule::Start`].
 pub(crate) static STALE_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1172,6 +1309,10 @@ const FLAG_CHECKED: u8 = 1 << 0;
 /// Entry flag: the slot was uploaded in part and has a mapped-bytes count
 /// (`>= 1`) in [`TextureQueue::mapped`].
 const FLAG_MAPPED: u8 = 1 << 1;
+/// Entry flag: a slot given up as streamed out whose memory came back
+/// ([`TextureQueue::changed_soon`]): taken with the slots looked at before,
+/// the first of a pass.
+const FLAG_SOON: u8 = 1 << 2;
 /// Sentinel index in [`Due::again`] meaning the slot has no [`Checked`] entry.
 const NO_CHECKED: u32 = u32::MAX;
 
@@ -1192,7 +1333,7 @@ struct Entry {
     /// Looks in a row that found nothing to upload (its memory not mapped,
     /// or no more of it than at the last upload).
     looks: u8,
-    /// Bitmask of [`FLAG_CHECKED`] and [`FLAG_MAPPED`].
+    /// Bitmask of [`FLAG_CHECKED`], [`FLAG_MAPPED`] and [`FLAG_SOON`].
     flags: u8,
 }
 
@@ -1529,9 +1670,10 @@ fn scan_due(
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
                 }
-                if e.looks > 0 || mapped {
+                if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
                     // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped.)
+                    // leaves a look, `partly` some bytes mapped; and slots
+                    // given up as streamed out go first when they come back.)
                     let checked_pos = if again && let Some(defer) = defer.as_deref_mut() {
                         // (Asked later: its place in `due.again` and its slot.)
                         defer.push((due.again.len() as u32, e.index));
@@ -1885,6 +2027,15 @@ impl TextureQueue {
         self.marks.note_write(write);
         let due = self.entry(index).map_or(due, |e| e.due.min(due));
         self.put(index, Entry { due, written: frame, write, index, looks: 0, flags: 0 });
+    }
+
+    /// [`TextureQueue::changed`] of a slot given up as streamed out whose
+    /// memory came back: taken first by the next pass that has it due.
+    fn changed_soon(&mut self, index: u32, frame: u64, due: u64) {
+        self.changed(index, frame, due);
+        if let Some(&pos) = self.by_slot.get(&index) {
+            self.entries[pos as usize].flags |= FLAG_SOON;
+        }
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2665,6 +2816,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -3098,9 +3250,20 @@ impl HostHeap {
         if slots.is_empty() {
             return 0;
         }
+        // Slots given up as streamed out whose memory came back go first
+        // (`gone_neutral_on`); taken from their set before the queue is.
+        let soon: Vec<bool> = {
+            let mut gone = self.gone_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if gone.is_empty() { vec![false; slots.len()] } else { slots.iter().map(|slot| gone.remove(slot)).collect() }
+        };
         let mut textures = self.queue(super::queue_site::MADE_DUE);
-        for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+        for (&slot, soon) in slots.iter().zip(soon) {
+            if soon {
+                textures.changed_soon(slot, frame, frame + 1);
+                GONE_NEUTRAL[1].fetch_add(1, Relaxed);
+            } else {
+                textures.changed(slot, frame, frame + 1);
+            }
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -3399,7 +3562,13 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(index);
+        if gone_neutral_on() {
+            self.unmake_neutral(index);
+            self.gone_slots.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            GONE_NEUTRAL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.unmake(index);
+        }
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -3571,7 +3740,7 @@ impl HostHeap {
     }
 
     /// Drains deferred flips still sitting in unsubmitted command lists for
-    /// this heap so a decoration bake can mirror them out of `neutral()`.
+    /// this heap so a decoration bake can mirror them out of `neutral_of`.
     /// Entries that cannot be promoted yet (unmapped memory or deferred
     /// staging) must be returned via [`HostHeap::restore_pending_list_flip`].
     pub(crate) fn take_pending_list_flips(&self) -> Vec<PendingListFlip> {
@@ -3589,7 +3758,7 @@ impl HostHeap {
 
     /// Re-queues an unpromoted deferred flip drained by
     /// [`HostHeap::take_pending_list_flips`] so its originating command list
-    /// still flips it out of `neutral()` once submitted.
+    /// still flips it out of `neutral_of` once submitted.
     pub(crate) fn restore_pending_list_flip(&self, item: PendingListFlip) {
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
         pending.push(item);
@@ -3602,7 +3771,7 @@ impl HostHeap {
     }
 
     /// Looks up `(view, key)` for slot `index` prior to a synchronous bake
-    /// upload without replacing its current host descriptor with `neutral()`;
+    /// upload without replacing its current host descriptor with `neutral_of`;
     /// [`HostHeap::publish_uploaded_slot`] exposes the real descriptor and
     /// updates `Spans`/stride tracking once the GPU copy finishes.
     pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
@@ -3774,6 +3943,31 @@ impl HostHeap {
             Some(view) => streaming_fallback(&view, at),
             None => {
                 null_view(at);
+                None
+            }
+        };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, kept);
+    }
+
+    /// [`HostHeap::unmake`], but the slot shows a gray stand-in of its kind
+    /// ([`neutral_for`]; a null view for a kind that has none): what a slot
+    /// shows while its texture's first upload runs, not black. Under its lock.
+    fn unmake_neutral(&self, index: u32) {
+        self.quick_is(index, 0);
+        let Some(key) = self.made.get(index) else {
+            return;
+        };
+        self.made.set(index, 0);
+        if key == 0 {
+            return;
+        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => neutral_for(&view, self.at(index)),
+            None => {
+                null_view(self.at(index));
                 None
             }
         };
@@ -6659,8 +6853,13 @@ mod tests {
             let view = |dimension| View::Shader(0, Some([98, dimension, 5768, 0, 0, 1, 0, 1, 0, 0]));
             assert!(neutral_for(&view(4), at).is_some());
             assert!(neutral_for(&view(5), at).is_some());
-            assert!(neutral_for(&view(9), at).is_none());
-            assert!(neutral_for(&view(8), at).is_none());
+            // 1D, 3D and cube views: a stand-in of their kind
+            // (`VICTORY_NEUTRAL_ALL_KINDS`), else a null view.
+            for dimension in [2, 3, 8, 9, 10] {
+                assert_eq!(neutral_for(&view(dimension), at).is_some(), neutral_all_kinds(), "dimension {dimension}");
+            }
+            // Multisampled views never.
+            assert!(neutral_for(&view(6), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
@@ -6669,7 +6868,7 @@ mod tests {
     fn invalidated_compressed_texture_slots_keep_a_neutral_stand_in() {
         let Some(host) = host() else { return };
         let heap = HostHeap::new(false, 4).expect("a descriptor heap");
-        let fallback = neutral().expect("the neutral texture");
+        let fallback = neutral_of(Neutral::Flat).expect("the neutral texture");
         let srv = |format: DXGI_FORMAT, dimension: D3D12_SRV_DIMENSION| {
             View::Shader(0, Some([format.0 as u32, dimension.0 as u32, 5768, 0, 0, 1, 0, 1, 0, 0]))
         };
@@ -7088,6 +7287,33 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    /// The stand-ins' alpha as before unless asked for.
+    #[test]
+    fn the_stand_ins_alpha_is_a_half_unless_set() {
+        assert_eq!([None, Some("127"), Some(" 0 "), Some("256"), Some("x")].map(neutral_alpha), [128, 127, 0, 128, 128]);
+    }
+
+    /// A slot given up as streamed out whose memory comes back is taken
+    /// first, ahead of slots written later and never looked at; one noted as
+    /// changed the usual way keeps its place among them. (Upstream's test.)
+    #[test]
+    fn a_streamed_out_slot_whose_memory_came_back_goes_first() {
+        let mut q = TextureQueue::default();
+        for i in 0..8u32 {
+            q.written(10 + i, u64::from(i) + 1, 0, false);
+        }
+        q.changed_soon(3, 9, 9);
+        q.changed(4, 9, 9);
+        let order: Vec<u32> = q.due(9, 100).into_iter().map(|d| d.0).collect();
+        assert_eq!(order[0], 3);
+        assert_eq!(order.len(), 10);
+        assert_eq!(q.due(9, 1)[0].0, 3);
+        // Written again the usual way, it loses its place in front.
+        q.changed(3, 10, 10);
+        q.written(20, 11, 0, false);
+        assert_eq!(q.due(11, 100)[0].0, 20);
     }
 
     /// The queue of textures picked by index serves the slots looked at
@@ -7877,7 +8103,7 @@ mod tests {
             for e in &q.entries {
                 if e.due <= frame {
                     let mapped = e.flags & FLAG_MAPPED != 0;
-                    if e.looks > 0 || mapped {
+                    if e.looks > 0 || mapped || e.flags & FLAG_SOON != 0 {
                         again.push((e.index, e.write, q.checked(e.index)));
                     } else {
                         fresh.push((e.index, e.write));

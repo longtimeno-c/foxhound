@@ -196,6 +196,12 @@ $presets = [ordered]@{
     'stale-apart'   = @{ VICTORY_STALE_TEXTURES = 'apart' }
     # docs/upstream-083.md (upstream 771655c): a slot whose memory was away the moment its upload ended goes back into the texture queue (a picture fix)
     'flip-requeue'  = @{ VICTORY_FLIP_REQUEUE = '1' }
+    # docs/upstream-083.md (upstream 710c7f3): the gray stand-in's alpha just under a half, so cut-out surfaces are not drawn while they stream (a picture fix)
+    'neutral-alpha' = @{ VICTORY_NEUTRAL_ALPHA = '127' }
+    # docs/upstream-083.md (upstream 710c7f3, f50668f): gray stand-ins for volumes and cubes too, and for slots streamed out (a picture fix)
+    'neutral-kinds' = @{ VICTORY_NEUTRAL_ALPHA = '127'; VICTORY_NEUTRAL_ALL_KINDS = '1'; VICTORY_GONE_NEUTRAL = '1' }
+    # docs/upstream-083.md: upstream's texture-streaming picture fixes together, as upstream 0.8.3 runs with them
+    'streaming-fixes' = @{ VICTORY_PARTLY_CLAMP = '1'; VICTORY_STALE_TEXTURES = 'apart'; VICTORY_FLIP_REQUEUE = '1'; VICTORY_NEUTRAL_ALPHA = '127'; VICTORY_NEUTRAL_ALL_KINDS = '1'; VICTORY_GONE_NEUTRAL = '1' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

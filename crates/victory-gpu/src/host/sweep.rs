@@ -219,6 +219,17 @@ pub(super) fn line() {
         crate::descriptor::host::STALE_LEFT.load(Ordering::Relaxed),
         crate::descriptor::host::FLIP_AWAY.load(Ordering::Relaxed)
     );
+    let kinds = crate::descriptor::host::NEUTRAL_KINDS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let gone = crate::descriptor::host::GONE_NEUTRAL.each_ref().map(|n| n.load(Ordering::Relaxed));
+    tracing::info!(
+        "gray stand-ins given to slots since the start: {} of 2D views, {} of 1D, {} of 3D, {} of cubes (the last three with          VICTORY_NEUTRAL_ALL_KINDS=1); {} of them to slots streamed out, {} of those first in the queue when their memory came back          (VICTORY_GONE_NEUTRAL=1)",
+        kinds[0],
+        kinds[1],
+        kinds[2],
+        kinds[3],
+        gone[0],
+        gone[1]
+    );
     if crate::resource::partly_clamp() {
         tracing::info!(
             "textures not all mapped yet that were shown from their first whole level since the start (VICTORY_PARTLY_CLAMP=1): {}",
