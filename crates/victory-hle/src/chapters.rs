@@ -18,7 +18,8 @@
 //! the library folder is a chapter of its own, named by its save.
 //!
 //! Nothing here reads a save past its plain header, and nothing in the library
-//! is ever written. The swap:
+//! is ever written, but for the copies of story saves that `VICTORY_SAVE_HISTORY`
+//! adds and removes itself (`crate::save_history`). The swap:
 //! 1. copies the whole saves folder to the backup folder it is given and
 //!    compares every file, byte for byte; if that fails nothing else happens;
 //! 2. copies the chapter's containers beside the saves folder and compares them;
@@ -151,6 +152,10 @@ pub fn library(library: &Path) -> Vec<Chapter> {
             continue;
         }
         let folder = entry.file_name().to_string_lossy().into_owned();
+        // (A copy `VICTORY_SAVE_HISTORY` is still writing.)
+        if crate::save_history::unfinished(&folder) {
+            continue;
+        }
         let dir = entry.path();
         let (saves, (name, order)) = if folder.contains('~') {
             // A container put straight into the library.

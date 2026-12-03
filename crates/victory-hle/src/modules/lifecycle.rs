@@ -669,6 +669,10 @@ fn end() {
     } else if began.elapsed() > Duration::from_millis(50) {
         tracing::info!(ms = began.elapsed().as_millis() as u64, "waited for a game save to finish");
     }
+    // Its copy for the history (`VICTORY_SAVE_HISTORY`), if one is being written.
+    if !crate::save_history::finish(Duration::from_secs(5)) {
+        tracing::warn!("save history: a copy was still being written; ending anyway");
+    }
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();

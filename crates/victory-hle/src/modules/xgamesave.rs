@@ -435,10 +435,20 @@ impl Provider {
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
-        std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        std::fs::create_dir_all(&root).map_err(|e| {
+            io_error(&root, &e);
+            NO_ACCESS
+        })?;
         note_opened(&root);
         let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        let held = containers(&root); // converts old containers now
+        tracing::info!(
+            root = %root.display(),
+            containers = held.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
+            remaining_mb = remaining(&root) >> 20,
+            disk_free_mb = storage::disk_free(&root) >> 20,
+            "game saves opened"
+        );
         Ok(Provider { root })
     }
 
@@ -591,6 +601,28 @@ fn remaining(root: &Path) -> u64 {
         .min(storage::disk_free(root))
 }
 
+/// The name of an error as the public API documents it, for the log.
+fn error_name(hr: HRESULT) -> &'static str {
+    match hr {
+        INVALID_CONTAINER_NAME => "invalid container name",
+        NO_ACCESS => "no access",
+        OUT_OF_LOCAL_STORAGE => "out of local storage",
+        UPDATE_TOO_BIG => "update too big",
+        QUOTA_EXCEEDED => "quota exceeded",
+        E_INVALIDARG => "invalid argument",
+        _ => "error",
+    }
+}
+
+/// Logs a save call of the title's that gets the error `hr`, with the reason
+/// `why`: without such a line a log cannot tell a title that does not save
+/// from one that cannot. Returns `hr`.
+fn refused(hr: HRESULT, what: &str, container: &str, why: &str) -> HRESULT {
+    let (answer, code) = (error_name(hr), format!("{hr:#010x}"));
+    tracing::warn!(what, container, why, answer, code, "game save refused");
+    hr
+}
+
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
 /// replaces, does not fit: past the per-user quota (`used` bytes kept), or
 /// past the host disk's `free` bytes, which is not the user's quota (the
@@ -615,18 +647,61 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
+/// A committed update, for the log and the history.
+struct Done {
+    version: u64,
+    title: String,
+    /// What the update wrote, and the container's bytes in all.
+    written: usize,
+    bytes: u64,
+    blobs: usize,
+    /// The whole version, if it was asked for (`save_history`).
+    copy: Option<crate::save_history::Snapshot>,
+}
+
 impl Update {
-    /// Applies the update as one new version of the container.
+    /// Applies the update as one new version of the container, and logs it,
+    /// made or refused (never a save's contents).
     fn submit(&self) -> HRESULT {
+        let began = std::time::Instant::now();
+        let history = crate::save_history::most() > 0 && crate::save_history::wanted(&self.name);
+        match self.apply(history) {
+            Ok(done) => {
+                tracing::info!(
+                    container = self.name,
+                    title = done.title,
+                    version = done.version,
+                    written = done.written,
+                    bytes = done.bytes,
+                    blobs = done.blobs,
+                    ms = began.elapsed().as_millis() as u64,
+                    "game save written"
+                );
+                if let Some(copy) = done.copy {
+                    crate::save_history::keep_later(copy, runtime::title().saves());
+                }
+                S_OK
+            }
+            Err((hr, why)) => {
+                let asked: usize = self.changes.iter().filter_map(|(_, d)| d.as_ref()).map(Vec::len).sum();
+                refused(hr, "an update", &self.name, &format!("{why} ({asked} bytes to write)"))
+            }
+        }
+    }
+
+    /// [`Update::submit`] without its log lines: the commit, or the error for
+    /// the title and the reason.
+    fn apply(&self, history: bool) -> Result<Done, (HRESULT, String)> {
+        let failed = |e: &std::io::Error| (io_error(&self.dir, e), e.to_string());
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) => return Err(failed(&e)),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
+            return Err((NO_ACCESS, "the container's folder belongs to another name".into()));
         }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
@@ -651,7 +726,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
+            return Err((UPDATE_TOO_BIG, format!("{MAX_UPDATE} bytes at most")));
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             let sizes = v.sizes();
@@ -660,21 +735,38 @@ impl Update {
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
-            return hr;
+        let used = used_bytes(root);
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
+            return Err((hr, format!("{used} of {QUOTA} bytes used, {free} free on the disk")));
         }
+        // The name the title gives the save, for the log and the history.
+        let header = blobs.iter().find(|(n, _)| n.contains("Header")).and_then(|(_, s)| match s {
+            Source::Data(d) => header_title(d),
+            Source::Kept(from) => header_title(&std::fs::read(from).ok()?),
+        });
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let number = current.as_ref().map_or(1, |v| v.highest + 1);
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
+            return Err(failed(&e));
         }
+        let version = self.dir.join(format!("v{number}"));
+        let title = header.or(display.map(str::to_owned)).filter(|t| !t.is_empty());
+        let title = title.unwrap_or_else(|| self.name.clone());
+        let copy = history.then(|| crate::save_history::snapshot(&version, &self.name, &title));
+        let copy = copy.and_then(|copy| {
+            copy.inspect_err(|e| tracing::warn!(container = self.name, %e, "save history: no copy kept (the save itself is fine)"))
+                .ok()
+        });
+        let size = |i: usize| std::fs::metadata(version.join(i.to_string())).map_or(0, |m| m.len());
+        let bytes = (0..blobs.len()).map(size).sum();
+        let done = Done { version: number, title, written, bytes, blobs: blobs.len(), copy };
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
             step();
         }
-        S_OK
+        Ok(done)
     }
 }
 
@@ -695,6 +787,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     step();
     let _ = std::fs::remove_dir_all(&gone);
+    tracing::info!(container = name, "game save deleted by the title");
     S_OK
 }
 
@@ -821,7 +914,7 @@ extern "system" fn initialize_async(
 ) -> HRESULT {
     let saves = runtime::title().saves();
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-        Err(NO_ACCESS)
+        Err(refused(NO_ACCESS, "opening the saves", "", "no data folder"))
     } else {
         Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
     };
@@ -860,8 +953,8 @@ extern "system" fn delete_async(
 ) -> HRESULT {
     let hr = match (get(provider), text(name)) {
         (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
+        (Some(_), Some(name)) => refused(INVALID_CONTAINER_NAME, "a deletion", &name, "its name"),
+        _ => refused(E_INVALIDARG, "a deletion", "", "no provider or no name"),
     };
     xasync::finished(block, (&raw const DELETE).cast(), hr)
 }
@@ -910,10 +1003,10 @@ extern "system" fn create_container(
     out: *mut *mut Container,
 ) -> HRESULT {
     let (Some(p), Some(name)) = (get(provider), text(name)) else {
-        return E_INVALIDARG;
+        return refused(E_INVALIDARG, "a container", "", "no provider or no name");
     };
     if !valid_container(&name) {
-        return INVALID_CONTAINER_NAME;
+        return refused(INVALID_CONTAINER_NAME, "a container", &name, "its name");
     }
     put(out, give(p.container(&name)))
 }
@@ -1034,7 +1127,7 @@ extern "system" fn create_update(
     out: *mut *mut Update,
 ) -> HRESULT {
     let Some(c) = get(container) else {
-        return E_INVALIDARG;
+        return refused(E_INVALIDARG, "a new update", "", "no container");
     };
     put(
         out,
@@ -1059,13 +1152,13 @@ extern "system" fn write_blob(
 ) -> HRESULT {
     // SAFETY: a handle we gave out; the title does not use it concurrently.
     let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else {
-        return E_INVALIDARG;
+        return refused(E_INVALIDARG, "a blob", "", "no update or no name");
     };
     if name.is_empty() || (data.is_null() && size > 0) {
-        return E_INVALIDARG;
+        return refused(E_INVALIDARG, "a blob", &update.name, "an empty name or no data");
     }
     if size > MAX_UPDATE {
-        return UPDATE_TOO_BIG;
+        return refused(UPDATE_TOO_BIG, "a blob", &update.name, &format!("{size} bytes, {MAX_UPDATE} at most"));
     }
     let data = if size == 0 {
         Vec::new()
@@ -1084,12 +1177,15 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
             update.changes.push((name, None));
             S_OK
         }
-        _ => E_INVALIDARG,
+        _ => refused(E_INVALIDARG, "a blob's deletion", "", "no update or no name"),
     }
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    let hr = match get(update) {
+        Some(update) => update.submit(),
+        None => refused(E_INVALIDARG, "an update", "", "no update"),
+    };
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -1635,6 +1731,93 @@ mod tests {
         assert!(found.is_empty());
         close_container(this, container);
         close_provider(this, provider);
+    }
+
+    /// What a submitted update tells the log and the history.
+    #[test]
+    fn an_update_says_what_it_wrote_or_why_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let named = |name: &str, blobs: &[(&str, Vec<u8>)]| Update {
+            name: name.into(),
+            dir: container_dir(root, name),
+            display: Some("shown".into()),
+            changes: blobs.iter().map(|(n, d)| (n.to_string(), Some(d.clone()))).collect(),
+        };
+        let both = [("Save Game Data", vec![7; 100]), ("Save Game Header", header("(Autosave) One"))];
+        let done = named("SARC0015", &both).apply(true).map_err(|e| e.1).unwrap();
+        assert_eq!((done.version, done.title.as_str(), done.blobs), (1, "(Autosave) One", 2));
+        assert_eq!((done.written as u64, done.bytes), (done.bytes, 100 + both[1].1.len() as u64));
+        assert!(done.copy.is_some());
+        // Only the data again: the header that was kept says the title.
+        let done = named("SARC0015", &both[..1]).apply(false).map_err(|e| e.1).unwrap();
+        assert_eq!((done.version, done.title.as_str(), done.written), (2, "(Autosave) One", 100));
+        assert!(done.bytes > 100 && done.copy.is_none());
+        let done = named("Plain", &both[..1]).apply(false).map_err(|e| e.1).unwrap();
+        assert_eq!(done.title, "shown");
+        let big = named("Big", &[("Save Game Data", vec![0; MAX_UPDATE + 1])]);
+        assert_eq!(big.apply(false).err().map(|e| e.0), Some(UPDATE_TOO_BIG));
+        assert_eq!(big.submit(), UPDATE_TOO_BIG);
+    }
+
+    /// Run by the next test in a process of its own, where the switch is on;
+    /// does nothing otherwise.
+    #[test]
+    fn history_child() {
+        let Ok(place) = std::env::var("VICTORY_SAVE_HISTORY_CHILD") else {
+            return;
+        };
+        let place = PathBuf::from(place);
+        runtime::set_title(runtime::Title { id: 1, storage: place.join("title").join("storage"), ..Default::default() });
+        let p = Provider::open(&runtime::title().saves(), Some("scid")).unwrap();
+        for (name, n) in [("SARC0015", 1), ("Player", 2), ("SARC0015", 3), ("SARC0015", 4)] {
+            let c = p.container(name);
+            let update = Update {
+                name: c.name.clone(),
+                dir: c.dir.clone(),
+                display: None,
+                changes: vec![
+                    ("Save Game Data".into(), Some(vec![n; 250_000])),
+                    ("Save Game Header".into(), Some(header(&format!("(Autosave) Number {n}")))),
+                ],
+            };
+            assert_eq!(update.submit(), S_OK);
+            assert_eq!(read(&c, None).unwrap()[0].1, vec![n; 250_000]);
+        }
+        assert!(crate::save_history::finish(std::time::Duration::from_secs(60)));
+    }
+
+    /// The title's saves with `VICTORY_SAVE_HISTORY=2`: the newest two story
+    /// saves are in the library, whole; with a library that cannot be made,
+    /// the saves are the same.
+    #[test]
+    fn story_saves_are_kept_and_a_history_that_fails_costs_no_save() {
+        for works in [true, false] {
+            let place = tempfile::tempdir().unwrap();
+            let library = place.path().join("chapters");
+            if !works {
+                std::fs::write(&library, "a file where the folder would be").unwrap();
+            }
+            let done = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::xgamesave::tests::history_child", "--nocapture", "--test-threads=1"])
+                .env("VICTORY_SAVE_HISTORY_CHILD", place.path())
+                .env("VICTORY_SAVE_HISTORY", "2")
+                .env("VICTORY_CHAPTERS_DIR", &library)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+            let root = place.path().join("title").join("saves").join(format!("{:016X}", xuser::XUID)).join("scid");
+            let saved: Vec<_> = listed_in(&root).into_iter().map(|l| l.title).collect();
+            assert_eq!(saved.len(), 2, "{saved:?}");
+            assert!(saved.contains(&"(Autosave) Number 4".to_owned()));
+            let mut kept: Vec<(u8, usize)> = crate::chapters::library(&library)
+                .iter()
+                .map(|c| std::fs::read(current(&c.saves[0].dir).unwrap().unwrap().blob(0)).unwrap())
+                .map(|d| (d[0], d.len()))
+                .collect();
+            kept.sort();
+            assert_eq!(kept, if works { vec![(3, 250_000), (4, 250_000)] } else { vec![] });
+        }
     }
 
     /// Only `v<N>` as `commit` writes it is a version: `v01` and the like

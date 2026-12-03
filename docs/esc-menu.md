@@ -235,8 +235,64 @@ profile's saves folder named in `from.txt`.
 - `launcher/Launcher.cs`: the Chapters profile, the Chapters window (`ChaptersForm`, `ChapterLibrary`), the
   `victory-chapter` line and the play after the game ended.
 
+### The saves the title makes, kept (`VICTORY_SAVE_HISTORY=<n>`, off by default; not yet tried with the game)
+
+A container holds its newest version only: each commit removes the one before. The title writes its autosave into
+one container again and again, so playing on never adds up to a list of chapters by itself. With
+`VICTORY_SAVE_HISTORY=50`, each story save (`SARC...`) that was committed is also copied whole into the chapter
+library, and the newest 50 copies stay:
+
+```text
+chapters\save 20261203-101955 SARC0015 (Autosave) <title>\
+    chapter.txt         name = (Autosave) <title>, 2026-12-03 10:19:55
+    save-history.txt    which files foxhound wrote here, with sizes and hashes
+    SARC0015~<hash>\v7\0, 1, manifest
+```
+
+The Chapters window and the Esc panel list them like any chapter, and play them the same way.
+
+- **The save comes first.** The title's commit is done before anything else happens. Its files are read into memory
+  as part of the call (about 250 KB, just written). A thread of its own writes the copy into a `...new` folder, which
+  the list leaves out, reads every file back and compares it, then renames the folder. Any failure is one line in the
+  log, and the title gets the same answer as without the switch. Quitting waits up to 5 s for a copy under way.
+- **Only foxhound's own copies are ever removed**, and only while they're untouched. To keep one for good, rename its
+  folder or change the name in its `chapter.txt`: it no longer matches its `save-history.txt`, so it's neither counted
+  nor removed. Chapters you made are never looked into further than that file.
+- No copy is made when the chapters folder is inside the title's saves folder, when the disk has less than 256 MB
+  left besides the copy, or for a container over 64 MB.
+
+**Code:** `crates/victory-hle/src/save_history.rs` with its tests (made-up containers in temp folders), and
+`Update::submit` in `xgamesave.rs`.
+
+### What the log says about saves (every build, no switch)
+
+| Line | Meaning |
+|---|---|
+| `game saves opened` | the title opened its saves: the containers there, the quota it's told is left (256 MB less what is used, or what the disk has free if that is less) |
+| `game save written` | an update the title submitted is on the disk: container, the save's title from its plain header, version, bytes, time taken |
+| `game save refused` | a save call got an error: which call, the container, the reason (quota, full disk, too big, a bad name, a file error) and the code the title was given |
+| `game save deleted by the title` | the title deleted a container |
+
+No line holds a save's contents. **A session with `game saves opened` and neither of the next two is one in which the
+title never tried to save**, which logs before 2026-12-03 could not show: successful saves and some refusals had no
+line.
+
+### Why there may be only one story save
+
+- **Proven:** story saves do work here. The autosave was written and later replaced by a newer version of itself, which
+  removed the older one (see above).
+- **Proven:** in seven sessions' logs the title called no save, user or storage method that foxhound lacks
+  (`runtime method not implemented` never appears), and no file error was logged for a save.
+- **Reported by others:** the title opens saving only after a point early in the story, when the player first reaches
+  a certain house (upstream issue #46: a player, and the maintainer, who closed it as the title's own behaviour).
+- **Not proven:** that the sessions without a new save had no refusal. The log had no line for some of them. The
+  sizes speak against it (a 250 KB save against 16 MB an update, 256 MB of quota and gigabytes of free disk), and the
+  lines above settle it in the next session.
+
 ### What needs a game test
 
+0. With `VICTORY_SAVE_HISTORY=50`: play past the next autosave. The log shows `game save written`, then `save
+   history: a copy kept`, and the Chapters window lists the copy.
 1. A chapter made from your own "(Autosave) Prologue" container: Chapters → Play this chapter. Check the
    backup folder and `chapters.log`, that the game starts on the Chapters profile, and that its load menu lists
    the save and loads it.

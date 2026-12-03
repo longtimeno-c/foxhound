@@ -24,6 +24,8 @@ pub use victory_gpu::frames_begun;
 pub mod modules;
 mod registry;
 pub mod runtime;
+/// Copies of the title's story saves in the chapter library (`VICTORY_SAVE_HISTORY`).
+mod save_history;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
