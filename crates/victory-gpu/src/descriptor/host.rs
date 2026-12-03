@@ -16,6 +16,8 @@ use crate::host::host;
 
 pub(crate) mod hurry;
 mod slotwatch;
+mod taken;
+mod written;
 
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
@@ -136,6 +138,8 @@ pub(crate) struct HostHeap {
     /// Texture slots written after this frame's texture pass
     /// (`VICTORY_KEEP_SHOWN=3`: [`hurry`]).
     hurry: hurry::Hurry,
+    /// Slots made stale that keep their picture for some frames.
+    taken: taken::Taken,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
@@ -2806,6 +2810,7 @@ impl HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             hurry: hurry::Hurry::default(),
+            taken: Default::default(),
             heap,
             cpu,
             step,
@@ -3937,16 +3942,16 @@ impl HostHeap {
         }
     }
 
-    /// Drops the made view and publishes a fallback of its kind. Under its
-    /// lock ([`Made`]).
-    fn unmake(&self, index: u32) {
+    /// Drops the made view and publishes a fallback of its kind; whether that
+    /// is the gray stand-in. Under its lock ([`Made`]).
+    fn unmake(&self, index: u32) -> bool {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
-            return;
+            return false;
         };
         self.made.set(index, 0);
         if key == 0 {
-            return;
+            return false;
         }
         let at = self.at(index);
         let kept = match view_at(key as u32, (key >> 32) as u32) {
@@ -3956,10 +3961,12 @@ impl HostHeap {
                 None
             }
         };
+        let gray = kept.is_some();
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
         self.keep(index, kept);
+        gray
     }
 
     /// [`HostHeap::unmake`], but the slot shows a gray stand-in of its kind
@@ -3995,11 +4002,15 @@ impl HostHeap {
             if slot == index || key == 0 {
                 continue;
             }
+            if taken::frames() != 0 {
+                self.taken.put(crate::frame::current() + taken::frames(), slot, key);
+                continue;
+            }
             let made = self.made.lock(slot);
             if self.made.get(slot) == Some(key) {
-                self.unmake(slot);
+                let gray = self.unmake(slot);
                 drop(made);
-                self.slot_away(slot, key, 0, slotwatch::Shows::Nothing);
+                self.slot_taken(slot, key, gray);
             }
         }
     }
@@ -5046,7 +5057,8 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // (Not if its texture is on the card: [`written`].)
+            let later = !for_draw && (view.is_buffer() || waiting.is_some()) && !written::there(&view);
             // What the slot showed, if a texture ([`hurry`]).
             let mut kin_shown = None;
             // Another view of the placed texture the slot shows already (a
@@ -5146,6 +5158,7 @@ impl HostHeap {
             let kept = match made {
                 Some(kept) => kept,
                 None if self.sampler => None,
+                None if later && written::gray(&view) => neutral_for(&view, self.at(index)),
                 None if waiting.is_some() => streaming_fallback(&view, self.at(index)),
                 None => {
                     null_for(&view, self.at(index));
@@ -5156,12 +5169,14 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, has_view && twinned(&view));
+            let gray = later && kept.is_some();
             self.keep(index, kept);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
             if later && is_texture_view(&view) {
-                self.slot_away(index, key, 0, slotwatch::Shows::Nothing);
+                let shows = if gray { slotwatch::Shows::Gray } else { slotwatch::Shows::Nothing };
+                self.slot_away(index, key, 0, shows);
             } else if has_view {
                 self.slot_back(index, key);
             }
@@ -6277,6 +6292,9 @@ impl Kin {
 fn kin(old: &View, new: &View) -> Kin {
     if same_placed_texture(old, new) {
         return Kin::Same;
+    }
+    if written::not_kept(old) {
+        return Kin::None;
     }
     if let (View::Placed(false, a, from), View::Placed(false, b, to)) = (old, new) {
         if a[0] == 1 || b[0] == 1 || from[1] != to[1] {

@@ -351,12 +351,13 @@ shape. Nothing in the log belongs to these pictures: no warning, no bake, no "ch
 
 | A slot written with a texture shows until that one is made | When |
 |---|---|
-| **nothing, so black** (a null view reads as zeros) | from the write until the next texture pass, if it showed nothing that stays: nothing, gray, a buffer, or a texture of another dimension. Also a slot found stale, as another texture was placed over its memory (1,750 to 3,400 in 5 s in this run) |
+| **nothing, so black** (a null view reads as zeros) | from the write until the next texture pass, if it showed nothing that stays: nothing, gray, a buffer, or a texture of another dimension. Also a slot found stale, as another texture was placed over its memory (1,259 in this run, see "After the first sessions"), and a slot that keeps the title's own null view (`KEEP_SHOWN=2` and 3) |
 | **gray** | from that pass until the upload has run |
 | **the texture it showed before** | all that time, with `KEEP_SHOWN=2` for any texture of the same dimension, with 1 for one of the same description elsewhere or another size |
 
 So black does not come from the gray stand-in, and `NEUTRAL_ALPHA` and `NEUTRAL_ALL_KINDS` do not touch it.
-`VICTORY_NEUTRAL_PENDING=1`, which was off, makes it gray for block-compressed textures. It is in the installed build.
+`VICTORY_NEUTRAL_PENDING=1`, which was off, makes it gray for block-compressed textures in stale slots and for texture
+objects that wait, but **not** for a placed texture just written, which nearly all of these are.
 
 The texture shown before can also change under the slot. A host copy belongs to a place in title memory and a
 description, not to a texture. When the title puts another texture of the same size and format there, that copy is
@@ -381,13 +382,87 @@ that are on the card. It does not close the part between the write and the pass,
 old. `KEEP_SHOWN=3` runs the pass again before the next draw, which closes that part for both. Together they cover a
 texture that is on the card; `TEXTURES_LAND_US` covers one whose upload is on its way, as far as it lands in time. The
 cases left: the new texture needs a list's upload (not its first), the fifth hurried pass of a frame, a texture made
-in the last second, and anything from buffers. So: `textures-prompt` with `VICTORY_NEUTRAL_PENDING=1`.
+in the last second, and anything from buffers. See the next section for what to run.
 
 **To name the slot:** `VICTORY_SLOT_WATCH=20` (off; preset `slot-watch`). Every 5 s it counts the slots away, apart by
 whether their texture was on the card, and what they showed: nothing, gray, the texture before, and how often that one
 was filled anew. Up to 20 a second of 256 texels and more get a line with both textures' sizes, formats and
 addresses. Record the screen with the clock visible and compare. A wrong picture without a line near it speaks for
 buffers, unless the second had all its lines. Which slots a draw picked stays unknown.
+
+### After the first sessions with SLOT_WATCH (2026-12-03, 12:08 and 12:20)
+
+Run 1 (120840): `KEEP_SHOWN=2`. Run 2 (122021): `SHOW_READY=1`, `KEEP_SHOWN=3`, `TEXTURES_LAND_US=2000`,
+`NEUTRAL_PENDING=1`. Other routes, `STALE_TEXTURES=apart` off in both. Gray for textures with a filled copy fell by
+three quarters; slots that showed nothing did not fall. Why, from the code and the named lines:
+
+1. **The write itself makes the null view** (`HostHeap::mirror`): a slot written with a placed texture, with nothing in
+   it worth keeping, gets `null_for`, and the pass replaces that by gray or by the texture. None of run 2's switches
+   changes this. They only make the pass come sooner.
+2. **The title's own null is kept.** The title writes a view without an object, or a texture at address 0, into slots
+   it has no texture for. With `KEEP_SHOWN=2` and 3 that counted as "another texture of the same dimension" and stayed,
+   black, until the upload had run; a texture at address 0 stays with 1 too if the description is the same. Of 1,974
+   slots named as keeping an unrelated view, 1,959 kept the title's null and 11 another texture. **So what 2 adds to 1
+   is nearly all black, not foreign pictures**, against what was guessed above for the skin.
+3. **Slots are made null on the way.** By the default rule all views at address 0 clash with one another: 132,985
+   slots in run 1 and 160,243 in run 2 were made stale, and all 96 that the logs name were views at address 0. A slot
+   given such a view goes on showing its old texture until the next one in another slot takes it. The run of 11:02 with
+   `apart` had 1,259 in 31 minutes. How many of the slots that showed nothing come from this is not known: the counts of
+   5 s hardly move together (correlation 0.44 and 0.28). **Run 3 (124258: run 2's switches with `apart` and
+   `DSTORAGE_WIDEN_KB=32`) answers it: few.** It had 926 stale slots, against 160,243, and as many that showed nothing:
+   2,385 in 5 s on average, against 2,352 in run 2. So the first two are what is left to fix.
+
+**How long:** of 1,041 and 1,813 named slots that showed nothing, most also showed gray. Those that did not were back
+after 0 to 1 frames at the median; those that did after 3 frames, most of that gray. The lines do not split the
+time. **"On the card" said too much:** it meant a filled host copy, which can hold what lay at the address before. Most
+slots that went on to gray needed an upload. The lines now tell the two apart ("held the right bytes all along").
+
+**Can shaders pick them?** Yes: they are slots of the heap that shaders index, live from the write on, and a null view
+reads as zeros there. Whether a draw did is known to the card alone. The title's own null in a slot says that it expects
+nothing to be drawn with it, or black, until it writes the texture; after that the black is ours.
+
+Written for this, off by default, **not run with the game yet**:
+
+| Switch | What |
+|---|---|
+| `VICTORY_WRITTEN_NEUTRAL=1` | gray from the write on, and the title's null is never kept |
+| `VICTORY_WRITTEN_NEUTRAL=2` | and a texture whose copy was filled from the very bytes there now is shown at the write. Cost: up to 8 MB a frame read to tell. Risk: a texture shown sooner than any list was sent after the write; those made in the last second are left out, as `SHOW_AFTER` wants |
+| `VICTORY_STALE_LATER=8` | a stale slot keeps its picture for 8 frames unless the title writes it. The older host copy lives that much longer |
+
+Gray is not right either: where black means "adds nothing" (light given off, dirt) a gray frame is more visible. That is
+why 1 stays a test and 2 is the one hoped for. `VICTORY_STALE_TEXTURES=apart` ends nearly
+all of 3 (run 3), but not the black slots. Preset for all: `slots-written`.
+
+**The vest, again:** in the run of 11:02 the count of stale slots stood still for most of the last 80 s (1,184 to 1,259
+in all): 2 and 33 before 11:33:39, and 40 between 11:33:49.2 and 11:33:54.5, the five seconds of the black vest and of the
+first patches. Those named earlier in that run are textures of another size put at the same address. A stale slot is black
+until the title writes it, which fits a vest black for two pictures and right again. It is the best lead so far, and one
+coincidence in time, not a proof. The brown patches are not black and stay open.
+
+**Which of the ten switches of that morning could do it** (by the code and that log's counters):
+
+| Switch | Black or dark? |
+|---|---|
+| `STALE_TEXTURES=apart` | makes fewer slots black; the 40 above would be stale by the default rule too |
+| `PARTLY_CLAMP` | can change which levels are read, so a blurred or wrong level; its count stood at 479 from 11:32:41 on. Showing more levels again is not counted |
+| `FLIP_REQUEUE` | no: its case came up 0 times |
+| `NEUTRAL_ALPHA=127` | gray stand-ins cut out by alpha vanish; nothing turns black |
+| `NEUTRAL_ALL_KINDS` | gray instead of black for 1D, 3D and cube views: brighter, not darker. A lookup table or a light volume in gray would look wrong on one material |
+| `GONE_NEUTRAL` | gray instead of black, for slots away for 3 s |
+| `SWEEP_ASIDE` | lets go of the same things under the same conditions, asked again under the lock; no way to a wrong picture found |
+| `LIST_UPLOAD_FLOOR`, `SPARE_WARM_MB` | keep spare memory; the PC was not short of it then |
+| `FILE_BUFFERED` | the same bytes by another way |
+
+None makes black of its own. Two take black away (`apart`, `NEUTRAL_ALL_KINDS`), so a picture without them is darker, if
+anything.
+
+**Darker shadows and more contrast in the clips of 12:08 and 12:20:** nothing that differs touches the title's exposure,
+tone mapping or our ambient light: those switches are equal in the three logs, and no commit up to e619f7f is in that
+code. Frame Generation copies finished pictures; the recorder may take them another way. Two switches that were on at
+11:33 could lighten a picture indirectly, as slots that stay empty read gray or right instead of black:
+`STALE_TEXTURES=apart` (small textures packed in one 4 KiB block made each other null "for good": 40,994 and 35,645
+such cases in the two later runs) and `NEUTRAL_ALL_KINDS` (sky cubes and light volumes while they wait). Not shown. To
+tell: the same save and time of day with and without `apart`.
 
 ### The drive: what can be done in software
 
@@ -452,6 +527,8 @@ Not built:
 | `show-ready` | `VICTORY_SHOW_READY=1` |
 | `copied-keep` | `VICTORY_COPIED_KEEP=1` |
 | `slot-watch` | `VICTORY_SLOT_WATCH=20` |
+| `written-neutral` / `written-ready` | `VICTORY_WRITTEN_NEUTRAL=1` / `=2` |
+| `slots-written` | `textures-prompt` + `VICTORY_WRITTEN_NEUTRAL=2`, `VICTORY_STALE_TEXTURES=apart`, `VICTORY_STALE_LATER=8` |
 | `writes-elsewhere` | `VICTORY_WRITES_ELSEWHERE=1` |
 | `bcpack-check` | `VICTORY_BCPACK_SIMD=check` |
 | `textures-prompt` | `VICTORY_SHOW_READY=1`, `VICTORY_KEEP_SHOWN=3`, `VICTORY_TEXTURES_LAND_US=2000` |

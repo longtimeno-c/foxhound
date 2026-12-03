@@ -3413,6 +3413,7 @@ impl State {
             // whose new view's upload has run are made from that.
             host.texture_views_remade();
             host.texture_slots_flip();
+            host.texture_slots_taken(frame, |slot| heap.handle(slot));
         });
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.

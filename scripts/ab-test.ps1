@@ -165,6 +165,9 @@ $presets = [ordered]@{
     'bcpack-check'  = @{ VICTORY_BCPACK_SIMD = 'check' }
     # docs/city-drops.md ("A frame of 5.2 seconds"): long frames' first uses of pipelines, and hard faults
     'first-use'     = @{ VICTORY_FIRST_USE = '1' }
+    'written-neutral' = @{ VICTORY_WRITTEN_NEUTRAL = '1' }
+    'written-ready' = @{ VICTORY_WRITTEN_NEUTRAL = '2' }
+    'slots-written' = @{ VICTORY_WRITTEN_NEUTRAL = '2'; VICTORY_STALE_TEXTURES = 'apart'; VICTORY_STALE_LATER = '8'; VICTORY_SHOW_READY = '1'; VICTORY_KEEP_SHOWN = '3'; VICTORY_TEXTURES_LAND_US = '2000' }
     'slot-watch'    = @{ VICTORY_SLOT_WATCH = '20' }
     'textures-prompt' = @{ VICTORY_SHOW_READY = '1'; VICTORY_KEEP_SHOWN = '3'; VICTORY_TEXTURES_LAND_US = '2000' }
     # docs/texture-popin.md: the title told its own heaps as its memory use, not the process's commit
