@@ -163,6 +163,7 @@ $presets = [ordered]@{
     'copied-keep'   = @{ VICTORY_COPIED_KEEP = '1' }
     'writes-elsewhere' = @{ VICTORY_WRITES_ELSEWHERE = '1' }
     'bcpack-check'  = @{ VICTORY_BCPACK_SIMD = 'check' }
+    'slot-watch'    = @{ VICTORY_SLOT_WATCH = '20' }
     'textures-prompt' = @{ VICTORY_SHOW_READY = '1'; VICTORY_KEEP_SHOWN = '3'; VICTORY_TEXTURES_LAND_US = '2000' }
     # docs/texture-popin.md: the title told its own heaps as its memory use, not the process's commit
     'ws-title'      = @{ VICTORY_WORKING_SET = 'title' }

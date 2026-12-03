@@ -340,6 +340,55 @@ What the new code adds (all off by default):
 - `VICTORY_WRITES_ELSEWHERE=1`: the runtime's writes are told at every address that shows the pages.
 - `VICTORY_BCPACK_SIMD=check`: both decoders, compared; the title gets the default one's bytes.
 
+### The clip of 11:33: one material of a character wrong for one or two pictures
+
+A second clip of the same run (11:33:12-56, 18 fps). The character stands fully shown, then at 11:33:53-55 hard-edged
+dark patches lie on his neck, shoulder and arm for one or two pictures, are gone, come back twice, and once the white
+vest is solid black inside its trim for two. Everything else is right. The three times the patches have the same
+shape. Nothing in the log belongs to these pictures: no warning, no bake, no "changed after its upload".
+
+**What the code can show in such a slot** (read in `descriptor/host.rs`; which of it happened is not known):
+
+| A slot written with a texture shows until that one is made | When |
+|---|---|
+| **nothing, so black** (a null view reads as zeros) | from the write until the next texture pass, if it showed nothing that stays: nothing, gray, a buffer, or a texture of another dimension. Also a slot found stale, as another texture was placed over its memory (1,750 to 3,400 in 5 s in this run) |
+| **gray** | from that pass until the upload has run |
+| **the texture it showed before** | all that time, with `KEEP_SHOWN=2` for any texture of the same dimension, with 1 for one of the same description elsewhere or another size |
+
+So black does not come from the gray stand-in, and `NEUTRAL_ALPHA` and `NEUTRAL_ALL_KINDS` do not touch it.
+`VICTORY_NEUTRAL_PENDING=1`, which was off, makes it gray for block-compressed textures. It is in the installed build.
+
+The texture shown before can also change under the slot. A host copy belongs to a place in title memory and a
+description, not to a texture. When the title puts another texture of the same size and format there, that copy is
+filled anew, and every slot that still keeps it shows the newcomer. That holds for 1 and 2, and 1,050,000 of this run's
+rewrites were of this kind ("of the same kind elsewhere").
+
+| Candidate | For | Against |
+|---|---|---|
+| a slot keeping an unrelated texture (best supported for the patches) | `KEEP_SHOWN=2` kept 1.6 million; a frame or two long, as here; hard edges that follow the body's surface, as another texture on its coordinates gives | the same shape three times wants the same old texture three times, or a slot of few users |
+| a slot showing nothing (best supported for the vest) | solid black, for as long; the trim is another material | a null normal or roughness map would look black too, so which texture is open |
+| slots rewritten for a texture that is on the card (`SHOW_READY`'s case) | this is *why* a texture long shown can be away: the title writes it into another slot. 2,000 to 5,700 slots in 5 s were such | |
+| buffers or constants of the material | one material at a time, and the right picture after. The ignored test `each_submission_reads_its_own_copy_in_pc_memory` shows that of three submissions prepared ahead the first two read the third's bytes, where the host copy is in the PC's memory. It fails the same on b74ef8b, before these changes | with `CARD_BUFFERS_MIN_KB=64` nearly all copies are on the card, where the same test passes. Nothing was counted |
+
+**Is `KEEP_SHOWN=2` worse than 0 or 1?** Not more often wrong, but wrong in another way. The same slots are away for the
+same time with each. With 0 all of them are black and then gray; with 1 the unrelated ones are. With 2 they show a
+picture that is another's: less visible where the two are alike (the same cloth in another size), worse where they
+are not, and it is the only one of the three that puts an unrelated texture on a body. `KEEP_SHOWN=1` would turn such
+patches black or gray, not away.
+
+**Would the new switches cover it?** `SHOW_READY=1` closes the part after the pass for textures with a staging buffer
+that are on the card. It does not close the part between the write and the pass, where the slot is black or keeps the
+old. `KEEP_SHOWN=3` runs the pass again before the next draw, which closes that part for both. Together they cover a
+texture that is on the card; `TEXTURES_LAND_US` covers one whose upload is on its way, as far as it lands in time. The
+cases left: the new texture needs a list's upload (not its first), the fifth hurried pass of a frame, a texture made
+in the last second, and anything from buffers. So: `textures-prompt` with `VICTORY_NEUTRAL_PENDING=1`.
+
+**To name the slot:** `VICTORY_SLOT_WATCH=20` (off; preset `slot-watch`). Every 5 s it counts the slots away, apart by
+whether their texture was on the card, and what they showed: nothing, gray, the texture before, and how often that one
+was filled anew. Up to 20 a second of 256 texels and more get a line with both textures' sizes, formats and
+addresses. Record the screen with the clock visible and compare. A wrong picture without a line near it speaks for
+buffers, unless the second had all its lines. Which slots a draw picked stays unknown.
+
 ### The drive: what can be done in software
 
 Ranked by what is expected for E:, with no spare RAM. Only the first was measured, and only by the benchmark above.
@@ -402,6 +451,7 @@ Not built:
 | `dstorage-join` | `VICTORY_DSTORAGE_JOIN_KB=128`, `VICTORY_DSTORAGE_WIDEN_KB=32` |
 | `show-ready` | `VICTORY_SHOW_READY=1` |
 | `copied-keep` | `VICTORY_COPIED_KEEP=1` |
+| `slot-watch` | `VICTORY_SLOT_WATCH=20` |
 | `writes-elsewhere` | `VICTORY_WRITES_ELSEWHERE=1` |
 | `bcpack-check` | `VICTORY_BCPACK_SIMD=check` |
 | `textures-prompt` | `VICTORY_SHOW_READY=1`, `VICTORY_KEEP_SHOWN=3`, `VICTORY_TEXTURES_LAND_US=2000` |

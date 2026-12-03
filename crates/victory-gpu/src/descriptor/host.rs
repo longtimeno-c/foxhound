@@ -15,6 +15,7 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 pub(crate) mod hurry;
+mod slotwatch;
 
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
@@ -3619,7 +3620,7 @@ impl HostHeap {
         let (true, Some(view)) = (key != 0, view) else {
             return false;
         };
-        let stale = {
+        let (stale, shown, gray) = {
             let _made = self.made.lock(index);
             let Some(shown) = self.made.get(index) else {
                 return false;
@@ -3634,7 +3635,8 @@ impl HostHeap {
                 Kin::Same => true,
                 kin => kin.kept(keep_shown()),
             });
-            if shown == 0 || !kept {
+            let gray = shown == 0 || !kept;
+            if gray {
                 note_neutral_over(shown, old.as_ref(), &view);
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -3646,9 +3648,10 @@ impl HostHeap {
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
                 self.keep(index, kept);
             }
-            stale
+            (stale, shown, gray)
         };
         self.unmake_stale(index, stale);
+        self.slot_away(index, key, shown, if gray { slotwatch::Shows::Gray } else { slotwatch::Shows::Before });
         true
     }
 
@@ -3894,6 +3897,7 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                self.slot_back(f.index, f.key);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3991,9 +3995,11 @@ impl HostHeap {
             if slot == index || key == 0 {
                 continue;
             }
-            let _made = self.made.lock(slot);
+            let made = self.made.lock(slot);
             if self.made.get(slot) == Some(key) {
                 self.unmake(slot);
+                drop(made);
+                self.slot_away(slot, key, 0, slotwatch::Shows::Nothing);
             }
         }
     }
@@ -5072,6 +5078,7 @@ impl HostHeap {
                         self.hurry_written(kin_shown, &view);
                         drop(held);
                         self.unmake_stale(index, stale);
+                        self.slot_away(index, key, shown, slotwatch::Shows::Before);
                         return Some(view);
                     }
                 }
@@ -5099,7 +5106,8 @@ impl HostHeap {
                     Kin::Same => true,
                     kin => kin.kept(keep_shown()),
                 });
-                if shown == 0 || !kept {
+                let gray = shown == 0 || !kept;
+                if gray {
                     note_neutral_over(shown, old.as_ref(), &view);
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -5116,6 +5124,8 @@ impl HostHeap {
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
+                let shows = if gray { slotwatch::Shows::Gray } else { slotwatch::Shows::Before };
+                self.slot_away(index, key, shown, shows);
                 return Some(view);
             }
             #[cfg(feature = "diagnostics")]
@@ -5150,6 +5160,11 @@ impl HostHeap {
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
+            if later && is_texture_view(&view) {
+                self.slot_away(index, key, 0, slotwatch::Shows::Nothing);
+            } else if has_view {
+                self.slot_back(index, key);
+            }
         }
         Some(view)
     }
