@@ -158,6 +158,9 @@ $presets = [ordered]@{
     'keep-shown-3'  = @{ VICTORY_KEEP_SHOWN = '3' }
     'textures-land' = @{ VICTORY_KEEP_SHOWN = '3'; VICTORY_TEXTURES_LAND_US = '2000' }
     'dstorage-widen' = @{ VICTORY_DSTORAGE_WIDEN_KB = '32' }
+    'dstorage-join' = @{ VICTORY_DSTORAGE_JOIN_KB = '128'; VICTORY_DSTORAGE_WIDEN_KB = '32' }
+    'show-ready'    = @{ VICTORY_SHOW_READY = '1' }
+    'textures-prompt' = @{ VICTORY_SHOW_READY = '1'; VICTORY_KEEP_SHOWN = '3'; VICTORY_TEXTURES_LAND_US = '2000' }
     # docs/texture-popin.md: the title told its own heaps as its memory use, not the process's commit
     'ws-title'      = @{ VICTORY_WORKING_SET = 'title' }
     # docs/cpu3.md: a submission's write-watch asking made on 4 threads, a run of pages to each

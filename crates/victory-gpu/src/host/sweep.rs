@@ -230,6 +230,10 @@ pub(super) fn line() {
         gone[0],
         gone[1]
     );
+    let [late, ready] = crate::draw::SHOWN_LATE_TABLED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    tracing::info!(
+        "slots new to a texture that draws read through tables too, since the start: {late} shown only after the texture pass's list, {ready} at once as it was on the card (VICTORY_SHOW_READY=1)"
+    );
     if crate::resource::partly_clamp() {
         tracing::info!(
             "textures not all mapped yet that were shown from their first whole level since the start (VICTORY_PARTLY_CLAMP=1): {}",

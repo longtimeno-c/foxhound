@@ -234,7 +234,8 @@ under uploaded textures (none).
 - `VICTORY_TEXTURES_LAND_US=2000` (after ReVIctory 0a8f734c3 by zeex64): before a submission goes to the card, uploads
   on their way are waited for, 2 ms a frame at most.
 
-Together a slot written before a draw is recorded should show its texture in the same frame. Cost: up to 2 ms of the
+Together a slot written before a draw is recorded should show its texture in the same frame, if its upload went
+ahead on the copy queue; see the next section for how many that are. Cost: up to 2 ms of the
 sending thread, and the passes' time on the recording threads ("texture slots hurried" and "submissions that waited
 for textures" lines, every 1,000). A picture-level proof needs the diagnostics build: `VICTORY_POP_WATCH=<from>-<to>`
 (seconds) counts one-frame changes; compare `keep-shown-2` with `textures-land`.
@@ -242,6 +243,77 @@ for textures" lines, every 1,000). A picture-level proof needs the diagnostics b
 Looked at and left: ReVIctory's `VICTORY_SHOW_KNOWN` (needs its streamed-page stamps) and `VICTORY_TEXTURES_AT_ONCE`
 (needs its texture pass on a thread of its own); upstream #500 (a partial upload forgets the whole upload's
 fingerprint: right, but this log has no such uploads).
+
+## The session of 11:02 (2026-12-03): flicker with the drive nearly idle
+
+Log `foxhound-20261203-110241.log`, build b74ef8b, Frame Generation off (the log says so). Clothes, foliage and
+background textures flickered at about 11:06:30-11:06:50, with 0.7-0.9 workers reading, requests waiting 12-20 ms and
+1.4 GB of room on the card. So the drive does not explain it.
+
+**Found in the code and the counters: textures that are ready are hidden too.** A slot given a texture that has a
+staging buffer (draws read it through tables) is shown only after the pass's list has run, though nothing is uploaded.
+The gray texture, or the one shown before, stands there for about a frame. In 5 s:
+
+| | 11:05:13-18 (30 fps) | 11:06:35-40 (25 fps) |
+|---|---|---|
+| slots the pass found with such a texture | 16,170 | 11,988 |
+| uploaded ahead / in the pass's list | 150 / 478 | 1,248 / 1,611 |
+| the same as their host copy | 192 | 1,912 |
+| slots shown after the list | 11,191 | 6,209 |
+
+In the first window at most 670 of the 11,191 can belong to the other rows, so about 70 slots a frame were hidden for
+nothing. **Not known:** whether a shader picks these slots by their index. If only draws read them through tables, the
+gray was never seen, as those take their views from slots of their own.
+
+`VICTORY_SHOW_READY=1` (ours, off) shows them at once. A line every 5 s counts both kinds in every build ("slots new to
+a texture that draws read through tables too").
+
+The candidates, with what speaks for and against each:
+
+| Candidate | For | Against | So |
+|---|---|---|---|
+| slots shown late (gray, or another texture with `KEEP_SHOWN=2`) | 70 hidden slots a frame; 13 a frame go on showing another texture; foliage loses its leaves under an alpha of a half; scattered over the picture | the window flickered no more by these counts than 11:05:13-18, of which nothing was said | likely, unproven |
+| fine shimmer of DLSS Performance (1280x720 to 2560x1440) | foliage, clothes and far textures are where it shows; frames of 40-70 ms give it little history | no counter speaks for it. The 3 % of upscalings without jitter are the one zero entry of a 32-entry sequence, not a fault; no upscaling failed. DLSS gets no reactive mask (`reactive=false`) | open, cheap to tell apart |
+| textures changed after their upload | 88 lines in 5 minutes | 35 of them one slot; far too few | a small fault of its own |
+| stale small textures (`STALE_TEXTURES=apart`) | 308,000 the night before | 54 in all in this run | fixed, and not the cause |
+| `GPU_RO_SKIP`, `REFRESH_MIN`, `CARD_SETS`, `THIN_*` | new in this run | it flickered the night before without them; stale buffers move geometry rather than swap textures | unlikely; not excluded |
+
+**What `KEEP_SHOWN=3` and `TEXTURES_LAND_US` would cover:** only slots whose upload goes ahead, 1,248 of the 2,859
+uploads above (44 %), and none of the ready ones. Uploads in the pass's list still show a frame late. Run them together
+with `SHOW_READY` (preset `textures-prompt`).
+
+**Telling them apart, cheapest first:**
+
+1. With the installed build: stand still where it flickers and change only DLSS in the launcher (off, or Quality).
+   Gone or clearly finer: the upscaler. The same: the texture path. No risk, two launches.
+2. With a new build: `base` against `show-ready` on the same spot, then `textures-prompt`.
+
+`VICTORY_SHOW_AFTER=0` would also test the late slots without a new build, but it is there against losses of the
+device (page faults in textures shown while they were made), so don't.
+
+### The drive: what can be done in software
+
+Ranked by what is expected for E:, with no spare RAM. Only the first was measured, and only by the benchmark above.
+
+| Rank | What | Expected | Cost | State |
+|---|---|---|---|---|
+| 1 | `VICTORY_DSTORAGE_WIDEN_KB=32` | 2-8 times the reads if small ones dominate, -7 to -17 % if not | 64 KiB a worker, a copy | written |
+| 2 | `VICTORY_DSTORAGE_JOIN_KB=128`: waiting reads beside a started one in its file are read with it | up to the share of joinable reads; 0 if neighbours don't wait together | 128 KiB a worker (2 MB in all), a look through the queue at each start | written |
+| 3 | audio.rpf and movies.rpf on another disk by links | small: only what they take of E: while it is full, not known | a hard disk head; the user's own step | `dstorage-reads.py` gives their share |
+| 4 | `VICTORY_DSTORAGE_SAME=1` | the share of repeated reads | hashing on the workers | written before; the script's "MB again" bounds it |
+| 5 | order by offset | nothing known for an SSD; joining is the part that counts | later batches finish out of turn | not written |
+| 6 | another number of workers | none: 16 and 32 readers gave the same at 64 KiB; under 8 the drive idles | | keep 16 |
+| 7 | what is visible first | unknown to us; the title's own priorities and batch order are followed (`ORDER=oldest`) | | nothing to do |
+| 8 | `VICTORY_FILE_BUFFERED=1` | none for this: it is for the title's own file calls, and DirectStorage reads went through Windows' cache already | cache pages Windows takes back when short | on in this run, harmless |
+| 9 | a cache of often read blocks on C: | the share of reads that repeat between sessions | 8 GB free on C: is too little | not now |
+
+`ORDER=oldest` starts a batch's large reads first and so leaves its small ones for the end, all at once: the mix this
+drive is worst at. That is a guess from the code; `ds-order` against `base` on a load would tell.
+
+**First get the sizes.** The installed build can write them: `VICTORY_DSTORAGE_LOG=F:\dstorage.log` (a line a request,
+about 150 KB/s while loading; not on E: or the page file's disk), then
+`python -I scripts/dstorage-reads.py F:\dstorage.log 0 150`. It gives each file's reads, the share under 28 KiB, what is
+read again, and an upper bound of what joining can take.
 
 ## The switches (all off by default)
 
@@ -278,6 +350,9 @@ Not built:
 | `keep-shown-3` | `VICTORY_KEEP_SHOWN=3` |
 | `textures-land` | `VICTORY_KEEP_SHOWN=3`, `VICTORY_TEXTURES_LAND_US=2000` |
 | `dstorage-widen` | `VICTORY_DSTORAGE_WIDEN_KB=32` |
+| `dstorage-join` | `VICTORY_DSTORAGE_JOIN_KB=128`, `VICTORY_DSTORAGE_WIDEN_KB=32` |
+| `show-ready` | `VICTORY_SHOW_READY=1` |
+| `textures-prompt` | `VICTORY_SHOW_READY=1`, `VICTORY_KEEP_SHOWN=3`, `VICTORY_TEXTURES_LAND_US=2000` |
 | `ws-title` | `VICTORY_WORKING_SET=title` |
 
 Measure on a route that changes scene several times: a drive into a new area, a cutscene cut, a fast travel. Run

@@ -966,6 +966,11 @@ fn recheck_shown() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SHOWN").is_some_and(|v| v == "1"))
 }
 
+/// Slots new to a texture that draws read through tables too, since the start:
+/// shown once the pass's list has run, and shown at once as the texture was on
+/// the card already (`VICTORY_SHOW_READY=1`).
+pub(crate) static SHOWN_LATE_TABLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Counters of [`fresh_first`] and [`recheck_shown`], since the start:
 /// passes whose order changed, slots moved ahead of looks again; last looks
 /// that kept a slot looking (its pages shown elsewhere), and looks past the
@@ -3931,6 +3936,16 @@ impl State {
                 break;
             }
             let late = late && ahead.is_none();
+            // `VICTORY_SHOW_READY=1`: its texels are on the card, put there by a
+            // list submitted before this one. (Not if it was made in the last
+            // second: lists on the card may have begun before it was.)
+            let ready = late
+                && tabled
+                && partly.is_none()
+                && shown_lower.is_none()
+                && crate::texture::show_ready()
+                && !texture.is_some_and(crate::pool::fresh)
+                && crate::texture::ready(resource, first);
             let _ = crate::residency::take_staging_deferred();
             if let Some(view) = &view
                 && ahead.is_none()
@@ -3960,7 +3975,14 @@ impl State {
                 shown(2, || host.texture_slot_flip(list, index, handle));
             }
             if late && let Some(handle) = heap.handle(index) {
-                shown(1, || host.texture_slot_show_after(list, index, handle));
+                if tabled {
+                    SHOWN_LATE_TABLED[usize::from(ready)].fetch_add(1, Ordering::Relaxed);
+                }
+                if ready {
+                    at_once(false);
+                } else {
+                    shown(1, || host.texture_slot_show_after(list, index, handle));
+                }
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()

@@ -1018,25 +1018,38 @@ fn work(scheduler: &'static Scheduler) {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        // (`VICTORY_DSTORAGE_JOIN_KB`: the waiting reads beside it in its file.)
+        let group = join::take(&mut lanes, &job);
         drop(lanes);
-        let started = std::time::Instant::now();
-        let traced = Traced::start(&job);
-        let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
-        reading.end();
-        walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
-        if let Some(traced) = traced {
-            traced.end(&job, &result);
+        let held = group.as_ref().map(|group| join::read(&job.request, group));
+        run(scheduler, &job);
+        for job in group.into_iter().flat_map(|group| group.jobs) {
+            run(scheduler, &job);
         }
+        drop(held);
         lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
-        }
-        scheduler.finished.notify_all();
     }
+}
+
+/// Runs a started read and tells the scheduler of its end.
+fn run(scheduler: &Scheduler, job: &Job) {
+    let started = std::time::Instant::now();
+    let traced = Traced::start(job);
+    let reading = victory_gpu::timeline::span("streaming: a request");
+    let result = execute(&job.request);
+    reading.end();
+    walls_request(&job.request, &result, started);
+    stream_log::request(job, started, &result);
+    if let Some(traced) = traced {
+        traced.end(job, &result);
+    }
+    let mut lanes = scheduler.lock();
+    lanes.finish(job, result);
+    lanes.count(job, started);
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    scheduler.finished.notify_all();
 }
 
 /// Since the last summary ([`Lanes::count`]): nanoseconds from the title's
@@ -1116,6 +1129,7 @@ impl Lanes {
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
                 file_reads = format_args!("under 28 KiB / under 128 / larger: {}", reads_text()),
+                joined = format_args!("{:?} (reads of several, and how many more they brought)", join::counts()),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -1727,6 +1741,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     done
 }
 
+mod join;
 mod same;
 
 /// [`execute`] once it is known the request must run.
@@ -1940,6 +1955,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        return Ok(());
+    }
+    if join::held(request.source, request.offset, out) {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
@@ -2639,7 +2657,7 @@ mod tests {
     }
 
     /// Lanes without workers: what `start` picks, and when statuses land.
-    fn lanes(staging: u64) -> Lanes {
+    pub(super) fn lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
             next_id: 0,

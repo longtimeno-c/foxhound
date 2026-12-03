@@ -1999,6 +1999,60 @@ fn staged_from(resource: This) -> u32 {
         .map_or(u32::MAX, |s| s.first)
 }
 
+/// `VICTORY_SHOW_READY=1` (off by default): a title slot that is given a texture
+/// whose host copy a list has filled already shows it at once. Unset: with
+/// `VICTORY_SHOW_AFTER=1` every slot new to a texture that draws read through
+/// tables too (one with a staging buffer) shows the gray texture, or what it
+/// showed before, until the list of the texture pass has run, about a frame,
+/// though nothing is uploaded for it.
+///
+/// In a log of 2026-12-03 that was most of the slots shown late: with 630
+/// textures uploaded in 5 s, 11,200 slots were (docs/texture-popin.md). What a
+/// draw reads through a table was right either way; a shader that picks such a
+/// slot by its index saw gray for that frame. How many do was not known when
+/// this was written.
+pub(crate) fn show_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_READY").is_some_and(|v| v == "1"))
+}
+
+/// Whether the levels from `first` on of `resource` are in its host copy: its
+/// staging buffer is that copy's and holds them, and a list submitted before
+/// now uploaded it. (Bytes the title changed since are put in by the next list
+/// that samples it, as for the slots that show it already.)
+pub(crate) fn ready(resource: This, first: u32) -> bool {
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return false;
+    };
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|map| map.get(&(resource as usize))).is_some_and(|s| {
+        let filled = s.uploaded.load(std::sync::atomic::Ordering::Relaxed);
+        is_ready(filled, s.serial == copy.serial, s.first, first.max(copy.base), s.on_demand)
+    })
+}
+
+/// See [`ready`]: a list `filled` the host copy from the staging buffer, which is
+/// of this copy (`same_copy`) and begins at level `from`; the view begins at
+/// `first`. Not with levels on demand: one may be without memory.
+fn is_ready(filled: bool, same_copy: bool, from: u32, first: u32, on_demand: bool) -> bool {
+    filled && same_copy && from <= first && !on_demand
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::is_ready;
+
+    #[test]
+    fn a_texture_is_ready_when_its_own_copy_was_filled_from_the_level_viewed() {
+        assert!(is_ready(true, true, 0, 0, false));
+        assert!(is_ready(true, true, 1, 3, false));
+        assert!(!is_ready(false, true, 0, 0, false), "no list uploaded it");
+        assert!(!is_ready(true, false, 0, 0, false), "a host copy made since");
+        assert!(!is_ready(true, true, 2, 1, false), "a level the view shows is not held");
+        assert!(!is_ready(true, true, 0, 0, true), "levels on demand");
+    }
+}
+
 /// Whether the levels from `first` on of `resource`'s host copy were filled
 /// from the bytes title memory holds now: an upload would bring nothing new.
 /// (Of 787 repeated uploads of a frame that streams 398 were equal in every
