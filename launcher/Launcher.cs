@@ -824,6 +824,10 @@ namespace Foxhound
             // A copy is made after the save, by a thread of its own, and is some 280 KB (session of 2026-12-03: autosaves
             // and a manual save, each copied; the first compared byte for byte). "SAVE_HISTORY=0" in "Further switches": none.
             "VICTORY_SAVE_HISTORY=50",
+            // The title's archives read through Windows' file cache: it opens them unbuffered and reads some 25,000
+            // small pieces one at a time before its first screen, 1-2 ms each from a SATA SSD (docs/splash.md: the
+            // black start 31-51 s, 6-11 s with it). The bytes are the same. "FILE_BUFFERED=0" in "Further switches": off.
+            "VICTORY_FILE_BUFFERED=1",
         };
 
         // Switches that do not change a shader's translation: left out of the stamp that decides
@@ -835,7 +839,7 @@ namespace Foxhound
             "VICTORY_PLACED_ORDER", "VICTORY_PLACED_READS", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR", "VICTORY_BCPACK_SAMPLES",
             "VICTORY_COMMIT_GROWTH", "VICTORY_DUMP", "VICTORY_DUMP_DIR", "VICTORY_HANG_DUMP",
             "VICTORY_PIPELINE_WAIT_MS",
-            "VICTORY_SAVE_HISTORY", "VICTORY_SLOT_WATCH", "VICTORY_FIRST_USE",
+            "VICTORY_SAVE_HISTORY", "VICTORY_SLOT_WATCH", "VICTORY_FIRST_USE", "VICTORY_FILE_BUFFERED",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
