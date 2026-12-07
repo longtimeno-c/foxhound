@@ -39,9 +39,10 @@ From the newest play, `foxhound-20261203-124258.log`, in the world: about 10,000
 
 The code is in `crates/victory-gpu/src/watch.rs`: `ask_run_with`, `WallSet`, `forget_walls`.
 
-- **What it keeps.** A wall `(a, b)` is a pair of pages, `a - 1` and `b`, that the kernel answers for one at a
-  time but refuses together. A wall is learned when a refused run's two halves are each answered. That costs no
-  extra call, because the halving makes those calls already.
+- **What it keeps.** A wall `(a, b)` is a pair of pages, `a - 1` and `b`, that the kernel refuses together. A wall
+  is learned when each of a refused run's two halves lies on one side: answered in one call, or a piece alone
+  (which `ask_rest` or `writes` asks by itself). That costs no extra call, because the halving makes those calls
+  already.
 - **How it is used.** Before a run is asked, it is cut at the first known wall that has pages of the run on both
   sides. Each side is then asked as a run of its own, which is where the halving would have ended, minus the
   refused calls on the way.
@@ -59,7 +60,36 @@ The code is in `crates/victory-gpu/src/watch.rs`: `ask_run_with`, `WallSet`, `fo
   - `runs_cut_at_walls_find_what_the_halving_finds` uses two real write-watched reservations. It checks that the
     halving and the cut find the same pages, that the wall is learned on the first asking and used on the
     second, and how a wrong wall behaves.
+  - `walls_are_learned_on_the_game_path_where_runs_halve_down_to_pieces_alone` takes the game's path
+    (`ask_first` on its thread, `ask_once`, `ask_ahead`, `ask_rest`) with four reservations of one range each, as
+    the game's host copies are. It checks that walls are learned from the first asking, that every wall is known
+    after a few, and that each asking finds every page written.
   - `refused_askings_cost` (ignored) is a timing test.
+
+### Why the first game run learned no walls (fixed)
+
+In the first run with the switch (log `foxhound-20261207-223314`, 4.8 minutes in the world, with
+`VICTORY_ASK_FIRST=1`), every asking line said about 615 kernel calls a frame, 338 of them refused, and
+"0.00 walls learned, 0 known".
+
+- **The cause.** A wall was learned only where both halves of a refused run were answered in a call. A piece alone
+  is never asked by `ask_run` (it is left to `ask_rest` or `writes`), so it counted as not answered. In the game
+  the ranges a submission refreshes are, it seems, nearly all host copies each in a reservation of its own (in
+  4.8 minutes not one refused run had both halves answered). A run of n pieces then
+  halves down to pieces alone: n - 1 refused calls and no half ever answered, so no wall, ever. The unit test had
+  two pieces in each reservation, so its halves were answered. It also called `ask_run_with` directly, because
+  `ask_walls()` was always off in tests, so the game's path (`ask_first`, `ask_once`, `ask_ahead`) was never
+  tested with the switch on. The asking thread and the counters were not the cause: `ask_run` is the one place
+  every path halves, and its counters are global.
+- **The fix.** A piece alone counts as lying on one side. A refused run whose halves are each a piece alone, or
+  answered, teaches the wall between them. Cut there, a run is asked exactly as the halving asked it: the piece
+  alone still goes to `ask_rest` or `writes`, so what is asked and found is unchanged. A run of n pieces in n
+  reservations learns about half its walls a frame (those found at the bottom of the halving), and is cut down to
+  its pieces after a few frames, when nothing more is refused. In tests `ask_walls()` now reads a switch the test
+  sets.
+- **Expect** "walls learned" above 0 in the first seconds, "known" to grow to some hundreds, and "refused" to fall
+  toward the calls that no wall can save (ranges that are not write-watched, asked alone by `ask_rest` or
+  `writes`).
 
 ### The gain to expect
 

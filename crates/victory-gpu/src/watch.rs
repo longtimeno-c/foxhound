@@ -1146,11 +1146,16 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 }
 
 /// [`ask_run`]; with `walls` ([`ask_walls`]) a run is first cut where a wall is known, and a wall
-/// is learned where a refused run's two halves were both answered. Whether the run was answered
-/// in one call.
+/// is learned where a refused run's two halves each lie on one side: answered in one call, or a
+/// piece alone. Whether the run lies on one side: answered in one call, or a piece alone (not
+/// asked here; [`ask_rest`] or [`writes`] ask it).
 fn ask_run_with(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>, walls: bool) -> bool {
     if pieces.len() < 2 {
-        return false;
+        // A piece alone has nothing of the run on another side: where a refused run halves down to
+        // it (in the game the pieces of a run seem nearly all host copies each in a reservation of
+        // its own: runs halved down to pieces alone, and in log `foxhound-20261207-223314` no wall was
+        // learned while only answered halves counted), the wall is between it and the other half.
+        return true;
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
@@ -1173,8 +1178,10 @@ fn ask_run_with(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, writ
     let a_whole = ask_run_with(a, asked, written, walls);
     let b_whole = ask_run_with(b, asked, written, walls);
     if walls && a_whole && b_whole {
-        // Each half lies in one write-watched reservation and the two together do not: whatever
-        // ends the first lies between the end of `a` and the start of `b`.
+        // Each half lies on one side (in one write-watched reservation, or a piece alone, which
+        // the kernel may refuse by itself) and the two together do not: whatever ends the first
+        // lies between the end of `a` and the start of `b`. Cut there, a run is asked as the
+        // halving asked it: each half by itself, a piece alone left as before.
         let a_end = a.iter().map(|p| p.1).max().unwrap_or(first);
         if WALLS.write().unwrap_or_else(|e| e.into_inner()).learn(a_end, b[0].0) {
             wall_count(WallCount::Learned);
@@ -1193,9 +1200,9 @@ fn ask_run_with(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, writ
 /// 4.5-6.0 ms a frame for the asking begun beside the first steps (`VICTORY_ASK_FIRST`) and the
 /// same submissions refresh the same copies frame after frame, so the same runs are refused again.
 ///
-/// What it keeps: walls, `(a, b)` page numbers such that page `a - 1` and page `b` were each
-/// answered in a call of their own and refused together (a refused run's halves were each
-/// answered, [`WallSet::learn`]). A run holding pages on both sides of a known wall is cut there
+/// What it keeps: walls, `(a, b)` page numbers such that page `a - 1` and page `b` lie on two
+/// sides: refused together, while each half of the refused run was answered in a call of its own
+/// or was a piece alone ([`WallSet::learn`]). A run holding pages on both sides of a known wall is cut there
 /// ([`WallSet::cut`]) and each side asked as a run of its own, as the halving would have come to,
 /// without the refused calls on the way.
 ///
@@ -1211,13 +1218,18 @@ fn ask_run_with(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, writ
 fn ask_walls() -> bool {
     #[cfg(test)]
     {
-        false
+        TEST_WALLS.load(std::sync::atomic::Ordering::Relaxed)
     }
     #[cfg(not(test))]
     {
         crate::asked_for!("VICTORY_ASK_WALLS")
     }
 }
+
+/// In tests, [`ask_walls`] as a test sets it (off unless a test turns it on), so that the paths the
+/// game takes (`ask_first`, `ask_once`, `ask_ahead`) can be tested with it.
+#[cfg(test)]
+static TEST_WALLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The walls [`ask_walls`] knows: by first page `a`, the page `b` (see there).
 struct WallSet {
@@ -4460,6 +4472,84 @@ mod tests {
         unsafe {
             VirtualFree(x as *mut _, 0, MEM_RELEASE);
             VirtualFree(y as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// The game's path (log `foxhound-20261207-223314`: `VICTORY_ASK_WALLS=1` with `VICTORY_ASK_FIRST=1`,
+    /// so `ask_first` on its thread, `ask_once`, `ask_ahead`, `ask_rest`): the ranges a submission
+    /// refreshes are host copies each in a reservation of its own, so a refused run halves down to
+    /// pieces alone, which `ask_rest` asks. There 338 of 615 calls a frame were refused and no wall
+    /// was ever learned: a wall was learned only where both halves were answered in a call, never
+    /// where they were pieces alone. Now each refusal teaches a wall, and the same submission asked
+    /// again is cut there until nothing is refused, finding the same pages written.
+    #[test]
+    fn walls_are_learned_on_the_game_path_where_runs_halve_down_to_pieces_alone() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _one = super::one_at_a_time();
+        // Four reservations of four pages, a page apart (so within one run, whatever else the
+        // process holds), in a range reserved and let go for them.
+        const R: usize = 4;
+        const STEP: usize = 5 * PAGE;
+        let bases = (0..32)
+            .find_map(|_| {
+                // SAFETY: a reservation of ours, let go at once; only its address is kept.
+                let at = unsafe { VirtualAlloc(std::ptr::null(), R * STEP, MEM_RESERVE, PAGE_READWRITE) } as usize;
+                assert_ne!(at, 0);
+                // SAFETY: reserved above.
+                unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+                let bases: Vec<usize> = (0..R)
+                    // SAFETY: fresh write-watched allocations at addresses just let go (another
+                    // thread may have taken one: then it fails and all are tried again).
+                    .map(|i| unsafe {
+                        VirtualAlloc((at + i * STEP) as *const _, 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+                    } as usize)
+                    .collect();
+                if bases.iter().all(|&b| b != 0) {
+                    return Some(bases);
+                }
+                for &b in bases.iter().filter(|&&b| b != 0) {
+                    // SAFETY: allocated above.
+                    unsafe { VirtualFree(b as *mut _, 0, MEM_RELEASE) };
+                }
+                None
+            })
+            .expect("four reservations next to each other");
+        let ranges: Vec<(usize, usize)> = bases.iter().map(|&b| (b, b + 4 * PAGE)).collect();
+        let pieces: Vec<(usize, usize)> = ranges.iter().map(|&(a, b)| (a / PAGE, b / PAGE)).collect();
+        // Each reservation ends where the next begins: the walls to learn.
+        let walls: Vec<usize> = pieces.iter().map(|p| p.1).take(R - 1).collect();
+        TEST_WALLS.store(true, Relaxed);
+        let mut known = 0;
+        for round in 0..R {
+            for (i, &b) in bases.iter().enumerate() {
+                // SAFETY: committed pages of ours.
+                unsafe { ((b + (i % 4) * PAGE) as *mut u8).write_volatile(1) };
+            }
+            let before: Vec<Option<u64>> = (0..R).map(|i| journal().written.get(&(pieces[i].0 + i % 4)).copied()).collect();
+            ask_first(ranges.clone()).wait();
+            // What is found is what the halving found: every page written this round, noted anew.
+            for i in 0..R {
+                let now = journal().written.get(&(pieces[i].0 + i % 4)).copied();
+                assert!(now.is_some() && now > before[i], "round {round}: page of reservation {i} not found written");
+            }
+            ask_once_end();
+            let w = WALLS.read().unwrap();
+            let now_known = walls.iter().filter(|&&a| w.by_start.get(&a).is_some_and(|&b| b > a)).count();
+            assert!(now_known > known || now_known == walls.len(), "round {round}: no wall learned ({now_known} of {})", walls.len());
+            known = now_known;
+        }
+        assert_eq!(known, walls.len(), "every wall learned");
+        // All known: the run is cut down to its pieces before the kernel is asked.
+        let w = WALLS.read().unwrap();
+        assert_eq!(w.cut(&pieces), Some(1));
+        assert_eq!(w.cut(&pieces[1..]), Some(1));
+        assert_eq!(w.cut(&pieces[2..]), Some(1));
+        drop(w);
+        TEST_WALLS.store(false, Relaxed);
+        WALLS.write().unwrap().forget(pieces[0].0, pieces[R - 1].1);
+        for &b in &bases {
+            // SAFETY: allocated above.
+            unsafe { VirtualFree(b as *mut _, 0, MEM_RELEASE) };
         }
     }
 
