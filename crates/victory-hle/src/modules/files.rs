@@ -723,6 +723,10 @@ pub extern "system" fn ReadFile(
     // SAFETY: plain calls.
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     title_io::read(len, ns);
+    // By file (`VICTORY_READ_STATS=1`, off by default).
+    if super::read_stats::on() {
+        super::read_stats::add_handle(file, u64::from(len), ns);
+    }
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a
     // refresh that guards its blocks before it does will not see it.

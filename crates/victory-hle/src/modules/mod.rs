@@ -29,6 +29,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;

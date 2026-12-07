@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -350,17 +349,29 @@ struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
+    /// The file as `VICTORY_READ_STATS` counts it (named only with it on).
+    named: Option<super::read_stats::Named>,
 }
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
+        use std::os::windows::io::AsRawHandle;
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        let named = super::read_stats::on().then(|| super::read_stats::named(first.as_raw_handle())).flatten();
+        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, named }
+    }
+
+    /// A read of `len` bytes of this file that took `nanos`, for
+    /// `VICTORY_READ_STATS`.
+    fn note(&self, len: usize, nanos: u64) {
+        if let Some(named) = &self.named {
+            super::read_stats::add(named, len as u64, nanos);
+        }
     }
 
     #[cfg(test)]
@@ -1134,6 +1145,7 @@ impl Lanes {
                 elapsed.as_secs_f64()
             );
             log_references(started);
+            scratch::line();
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1743,6 +1755,8 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 
 mod join;
 mod same;
+mod scratch;
+use scratch::Scratch;
 
 /// [`execute`] once it is known the request must run.
 fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -> HRESULT) -> Result<(), HRESULT> {
@@ -1760,10 +1774,10 @@ fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::new(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
-        Cow::Owned(packed)
+        Source::Ours(packed)
     } else {
         source
     };
@@ -1994,18 +2008,37 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::parse(&bytes).map_err(|e| e.to_string())
 }
 
+/// A compressed request's source, or zlib's output on its way to BCPack.
+enum Source {
+    /// The title's memory.
+    Title(&'static [u8]),
+    /// Read from the file, or inflated.
+    Ours(Scratch),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Title(bytes) => bytes,
+            Source::Ours(scratch) => scratch,
+        }
+    }
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file (into a buffer kept from an earlier request with
+/// `VICTORY_DSTORAGE_SCRATCH_MB`).
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Title(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::new(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Source::Ours(bytes))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -2064,6 +2097,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let took = started.elapsed().as_nanos() as u64;
     READING.fetch_add(took, Ordering::Relaxed);
     note_read(out.len(), took);
+    files.note(out.len(), took);
     result
 }
 
@@ -2136,7 +2170,7 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
+    let mut data = Scratch::zeroed(len);
     let n = fill(&mut data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little

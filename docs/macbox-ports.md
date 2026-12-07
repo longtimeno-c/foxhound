@@ -203,3 +203,90 @@ In the city drive of docs/city-drops.md, same save, A-B-B-A:
    Under 5 % is noise.
 3. Look at the picture: textures that stay stale or gray after streaming, and shadows or depth-tested decals that
    change. A skipped entry that should have been prepared shows as an old texture until the list changes.
+
+## DirectStorage and file reading (2026-12-07, branch `macbox-io`)
+
+The question: does macbox-gdk's streaming code have something that cuts the load-in stalls on this PC's game
+drive (E:, a SATA SSD without memory of its own, docs/texture-popin.md "The session of 21:27")? Its author shows
+the title running from a hard disk over SMB.
+
+### What the drive does now (log `foxhound-20261203-124258.log`, `VICTORY_DSTORAGE_WIDEN_KB=32`)
+
+The busiest 10 s of the world load had 43,757 requests, one file read each:
+
+| | reads | MB | ms each |
+|---|---|---|---|
+| under 28 KiB | 38,478 (88 %) | 230.9 | 2.4 |
+| 28-128 KiB | 3,669 | 212.2 | 5.0 |
+| larger | 1,610 | 639.1 | 10.8 |
+
+12.7 of the 16 workers were inside reads, 0.8 more were unpacking (BCPack 0.67), 1,167 reads were waiting, and a
+request waited 327 ms on average for a worker (1.7 s at most). With the widened reads the drive gave about 4,400
+reads a second, above the 3,500 measured for 32 KiB reads on their own. So the drive is still the limit, and the
+workers' own processor time is about a sixteenth of theirs. Through the rest of the session the lines show
+9,000-26,000 requests per 10 s with 1-8 workers reading and `queued_ms` mostly 6-80.
+
+### Triage, by stall time saved on this drive
+
+| # | macbox-gdk | Ours already | Expected here | Verdict |
+|---|---|---|---|---|
+| 1 | `MACBOX_READ_STATS`: reads and bytes by file, DirectStorage and `ReadFile` (`read_stats.rs`) | the 10 s line has reads by size, not by file; `VICTORY_DSTORAGE_LOG` logs every request, too heavy to leave on | none by itself. It names the files the drive's time goes to and their sizes, so the hot ones can go to a faster drive with a file link. That is the one change known to remove this stall ("no switch makes this drive a fast one") | **ported**, `VICTORY_READ_STATS=1` |
+| 2 | `MACBOX_DSTORAGE_WORKERS` (6 by default there, for the share's latency) | `VICTORY_DSTORAGE_WORKERS` (all processors) | fewer workers can only lower the reads in flight. More might raise the drive's rate: a SATA drive queues 32, we send at most 16. Not measured past 16 readers | preset `ds-workers-32`, no code |
+| 3 | `Scratch`: request buffers (sources, zlib output, scattered pages) kept in a 128 MiB pool | a fresh zeroed `Vec` for each | worker processor time only: the page faults of fresh multi-MB buffers. The workers spend about 1/16 of their time outside reads in loads, so the stall gains little; it frees processor time beside the frame | **ported**, `VICTORY_DSTORAGE_SCRATCH_MB=128` |
+| 4 | thread-local `zlib-rs` decoder per worker (f12ab26) | already: `inflate`'s thread-local `zlib_rs::Inflate` | 0 | nothing to port |
+| 5 | `MACBOX_DSTORAGE_OPTIONS` (queues that disable auto-submit wait for Submit) | our queues never submit themselves unless `VICTORY_DSTORAGE_HALF=1` | 0 | not applicable |
+| 6 | `MACBOX_DSTORAGE_ORDER=1` (held page reads keep their enqueue numbers) | nothing is held (see 5); `VICTORY_DSTORAGE_ORDER=oldest` orders batches | 0 | not applicable |
+| 7 | 60c3ac4, 7a267fd (write watch, texture uploads, descriptor sync, coalesced physical spans) | GPU side | | outside this work (victory-gpu, owned by others) |
+
+macbox-gdk has no read coalescing, block cache or prefetch of its own; ours has more there already
+(`VICTORY_DSTORAGE_WIDEN_KB`, `_JOIN_KB`, `_SAME`, `_IO`, `VICTORY_FILE_BUFFERED`). Its README's advice for its own
+case is a local SSD rather than a share, because "streaming titles rely heavily on random DirectStorage IOPS".
+
+### `VICTORY_READ_STATS=1` (crates/victory-hle/src/modules/read_stats.rs)
+
+After macbox-gdk's `crates/gdk-hle/src/modules/read_stats.rs`. Every DirectStorage file read (also the groups of
+`VICTORY_DSTORAGE_JOIN_KB`) and every title `ReadFile` is counted by the host's path of its handle, so both kinds of
+read of one file come together and the drive letter shows. Every 30 s, when there were reads since the last
+summary:
+
+```
+read stats: the title's file reads since the start, by time spent reading: <files>, <reads> (<small> under 28 KiB), <MB>, <ms> in all
+read stats: <path>: <reads> (<small> under 28 KiB), <MB>, <ms> in all, <ms> each, <%> of the time; the file <MB>
+```
+
+up to 20 files, the most time first. Differences from macbox-gdk: the time is counted (a slow drive limits reads,
+not bytes), small reads apart, the file's size is given, and DirectStorage's files are named by the host path, not
+the title's (`G:\...`). A `ReadFile` handle is named once; a handle the host gives out again for another file keeps
+the first name (rare: the title keeps its package files open). An overlapped `ReadFile` counts only its call's time.
+
+What to do with it: if a few files hold most of the time and fit on a faster drive, move them and leave a file link
+in the game folder (CLAUDE.md "Disk layout": `mklink` with the game closed). C: has about 20 GB free.
+
+### `VICTORY_DSTORAGE_SCRATCH_MB=<n>` (crates/victory-hle/src/modules/dstorage/scratch.rs)
+
+After macbox-gdk's `Scratch` in `crates/gdk-hle/src/modules/dstorage.rs`. 16 to 1024 are taken, 128 is meant. A
+request's buffers of 64 KiB and up (the compressed source read from the file, zlib's output on its way to BCPack, the
+bytes for physical pages that are not one view) come from a pool of at most 64 buffers and `n` MiB, the smallest
+large enough first, and go back to it. Differences from macbox-gdk: it is a switch; buffers for scattered pages are
+still zeroed (memset on memory already there), since their bytes reach the title even where a decoder wrote less;
+buffers under 64 KiB are left to the allocator.
+
+With it on, every 10 s beside the dstorage line:
+
+```
+dstorage: request buffers of 64 KiB and up since the last line (VICTORY_DSTORAGE_SCRATCH_MB) reused=… new=… new_mb=… kept_mb=…
+```
+
+Expected: `new` falls to near 0 after the first load, and `busy_workers` minus `reading_workers` falls by a few
+hundredths of a worker. If it does not, the allocator was already reusing the memory and the switch can go.
+
+### To test
+
+1. `read-stats` once, on the usual load (the first 90 s of the world). Read the "read stats:" lines at the end of
+   the load.
+2. `base` against `ds-workers-32`, A-B-B-A, same save: `queued_ms`, `reading_workers`, `file_reads` of the 10 s
+   dstorage lines in the load.
+3. `base` against `ds-scratch`: the request-buffers line, `busy_workers` minus `reading_workers`.
+
+None of them was run with the game yet. The checks (clippy both ways, `cargo test --workspace`, `cargo xtask
+policy`) passed, with unit tests for the read-stats table, path naming, and the buffer pool.

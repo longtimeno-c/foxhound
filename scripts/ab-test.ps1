@@ -228,6 +228,12 @@ $presets = [ordered]@{
     'table-memo'    = @{ VICTORY_TABLE_MEMO = '1' }
     # the same switch counting and timing only (every entry prepared; the would-be skips checked): the A side for 'table-memo'
     'table-memo-verify' = @{ VICTORY_TABLE_MEMO = 'verify' }
+    # docs/macbox-ports.md (macbox-gdk MACBOX_READ_STATS): the title's file reads by file, every 30 s (no speed-up: which files to move)
+    'read-stats'    = @{ VICTORY_READ_STATS = '1' }
+    # docs/macbox-ports.md (macbox-gdk's request buffers): DirectStorage buffers kept for the next requests
+    'ds-scratch'    = @{ VICTORY_DSTORAGE_SCRATCH_MB = '128' }
+    # docs/macbox-ports.md: 32 DirectStorage workers, twice the reads in flight to the drive
+    'ds-workers-32' = @{ VICTORY_DSTORAGE_WORKERS = '32' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
