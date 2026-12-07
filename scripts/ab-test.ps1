@@ -97,6 +97,11 @@ $presets = [ordered]@{
     'alloc-most'    = @{ VICTORY_RAM_LINE = '1'; VICTORY_ALLOCATOR_MOST = '2048' }
     'heap-purge'    = @{ VICTORY_RAM_LINE = '1'; VICTORY_HEAP_PURGE_S = '10' }
     'ram-lean2'     = @{ VICTORY_RAM_LINE = '1'; VICTORY_LIST_IDLE_S = '30'; VICTORY_SCRATCH_IDLE_S = '30'; VICTORY_ALLOCATOR_MATCH = '1'; VICTORY_RAM_KEEP_S = '30'; VICTORY_WINDOW_KB = '1024'; VICTORY_WINDOW_TAILS = '1'; VICTORY_ALLOCATOR_MOST = '2048'; VICTORY_HEAP_PURGE_S = '10' }
+    # Round 5 (docs/memory-commit.md, "Fifth round"): a soft floor under the process's working set, so Windows
+    # trims other programs and its caches first; 18 GB for a 32 GB PC (in play the working set was 14.7-21.4 GB),
+    # 20 GB to see whether more pays
+    'ws-floor'      = @{ VICTORY_RAM_LINE = '1'; VICTORY_WS_FLOOR_MB = '18432' }
+    'ws-floor-20'   = @{ VICTORY_RAM_LINE = '1'; VICTORY_WS_FLOOR_MB = '20480' }
     # Upstream PR candidates (docs/pr-candidates.md), off by default until measured:
     # #404, the list of steps done on the card recorded on a thread of its own
     'card-rec'      = @{ VICTORY_CARD_REC = '1' }

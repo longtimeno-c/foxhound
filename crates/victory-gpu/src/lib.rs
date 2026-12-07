@@ -112,6 +112,8 @@ mod watch;
 #[cfg(windows)]
 mod winrefresh;
 #[cfg(windows)]
+mod wsfloor;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]

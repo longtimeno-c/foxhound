@@ -340,6 +340,108 @@ after minute 5. Read the split line's "left" and "private not in memory", and bo
 - The biggest RAM lever left on our side is the host copies (3.2 GB). `VICTORY_PLACED_READS` (docs/placed-reads.md)
   reads title memory in place instead of copying it, once its noise is solved.
 
+## Fifth round: keeping our pages in RAM (2026-12-07)
+
+The aim changed from commit to frame time: keep the title's hot pages in RAM so that the window refreshes
+(docs/window-refresh.md) stop faulting. Read from the logs of 2026-12-07 (`foxhound-20261207-222013.log` and
+`-223314.log`, both with `ram-lean2`'s cuts and `VICTORY_RAM_LINE=1`), the code, and no new game run.
+
+### What holds the RAM in play
+
+The split line at minute 4-5 of play, the two sessions side by side:
+
+| Holder | 222013 | 223314 | In RAM? |
+|---|---|---|---|
+| process private (of it in RAM) | 27.6-28.5 GB (8.2-8.9) | 27.4-28.1 GB (13.6-14.4) | |
+| working set, private and shared | 14.7 GB | 21.4-21.7 GB | |
+| the card's own memory (DXGI local) | 8.6-8.9 | 8.3-8.6 | no: private commit only |
+| so private that lives in RAM, and of it out of the working set | 19.7, **10.8 out** | 19.5, **5.0-5.9 out** | |
+| the title's physical pages (sections, outside private) | 6.8 | 6.8 | mostly, as shared |
+| the title's `XMemVirtualAlloc` heaps (9, committed at the call) | 4.6 | 4.6 | the part touched |
+| host copies of title memory (windows 3.3-4.6) | 4.3-5.5 | 5.4-5.6 | the CPU sides refreshed are 0 % out |
+| our heap (mimalloc) | 3.1-3.2 | 2.9-3.2 | |
+| the driver's other system-memory buffers | 2.3 | 1.9 | |
+| host lists and preludes, empty (1,600) | 1.4 | 1.4 | |
+| left: allocators' growth, driver heaps, pipelines | 2.5-2.8 | 2.5-2.8 | |
+
+RAM free was 0.4-1.9 GB and the pressure rule held for all 60 s of each minute. In 222013 the hard faults of the
+process came in bursts of up to 1,241 in one frame (`VICTORY_FIRST_USE` lines, 2,672 in 252 slow frames); in
+223314, with 5 GB more of the process in RAM, nearly none.
+
+What is cold cannot be told holder by holder from these lines: Windows trims by age within the process, and
+the lines name sizes, not ages. Two things are known:
+
+- **Our copies' pages are warm.** The window refreshes found 0 % of the CPU sides they wrote out of the working
+  set in every five-second line of both sessions. `VICTORY_WINDOW_LOCK_MB` locks only those, so it cannot help.
+- **The 49-82 % of title memory "out" is partly no fault at all.** The sample asks Windows about the title's
+  address; with `VICTORY_SOFT_VIEWS=copies` (on in both sessions) some 26,000 views of the page-mapping copies are
+  placeholders that the host reads from their pages (`soft_read`, 9-11 GB in 10 s), never through that address.
+  They count as out. The share rose with the megabytes taken (49 % at 12 MB a frame, 82 % at 60 MB), as the
+  big texture-like runs of the tiled heap would. Section views (the physical pages) can also read as out when
+  the page is in RAM but was written through another view (DirectStorage writes through the section's own).
+  So the line's "about N ms of faults" was an upper bound by an unknown factor.
+
+### What was built
+
+1. **The window refresh line splits title memory's pages out** (every build; `crate::winrefresh::sample`): views in
+   the runtime's books alone (read from their pages, no fault), section views (the `Shared` bit of
+   `QueryWorkingSetEx`, valid or not: the physical pages), the title's private heaps (the rest: trimmed, or never
+   touched), and the share in runs taken for the first time (a window new, or let go and made again: the pressure
+   sweep let 3.8 GB of windows go in the first minute of 223314). The fault estimate no longer counts the views in
+   the books. Cost: one soft-view question per page out, in one sample of 16 pages per four refreshes.
+2. **`VICTORY_WS_FLOOR_MB=<n>`** (off by default; `crate::wsfloor`; n from 1024): when the layer starts, the
+   process's minimum working set is raised to n MB as a **soft** limit (`SetProcessWorkingSetSizeEx` with
+   `QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE`). Windows' working-set manager trims working
+   sets above their minimum first and goes under a soft minimum only when memory is critically short, so other
+   programs, the file cache and the standby list give way before our pages do. Nothing is locked or read ahead,
+   and no byte changes. A user has the privilege it needs (`SeIncreaseWorkingSetPrivilege`, granted to Users;
+   the test `wsfloor::tests::a_soft_floor_is_set_and_read_back` sets one).
+   - The floor is capped at the PC's RAM less 6 GiB (26 GiB on 32 GB). If Windows refuses it (the minimum is
+     charged against the memory it can keep resident for everyone), it is asked again 1 GiB lower, down to 1 GiB;
+     the result and the refusals are logged once. It never lowers a minimum already higher
+     (`VICTORY_WINDOW_LOCK_MB`'s). It ends with the process.
+   - **A line every 10 s** with the switch or `VICTORY_RAM_LINE=1`: "working set (VICTORY_WS_FLOOR_MB=..): floor ..
+     MB (.. refused), the process's minimum .. MB (soft); working set .. MB, .. MB of it private; page faults of the
+     process a frame: N, H of them hard; RAM free .. MB". N counts every fault, soft ones included (a trimmed page
+     faulted back, a page touched first), so it is the figure the floor should lower.
+
+Why the floor and not the other levers:
+
+| Lever | Verdict |
+|---|---|
+| `VirtualLock` of title memory | rejected: the title frees, remaps and protects its memory (guards, soft views, `XMemMapPhysicalPages`); locked pages would need the same minimum, and a lock the title's unmap drops silently leaves the budget wrong |
+| `SetProcessInformation(ProcessMemoryPriority)` | no use: normal (5) is the highest a process may ask, and ours is normal already; page priority orders the standby list, not trimming |
+| A hard minimum (`QUOTA_LIMITS_HARDWS_MIN_ENABLE`) | rejected: Windows could not trim us even when the PC is out of memory, and the driver's own locked pages compete with it |
+| More cuts of our own memory | the round 2-4 cuts saved 0.3-1.1 GB; the next big holders (host copies 5.4 GB, the title's heaps) are needed or the title's |
+
+Risks of the floor: other programs (the browser, Discord, the shell) lose RAM first and are slow when next used;
+the file cache shrinks, which the title's buffered reads (`VICTORY_FILE_BUFFERED=1`) may feel as slower loading; on
+a PC where the floor plus the others' needs pass the RAM, everyone pages, the game too. A soft floor keeps Windows'
+last resort: under critical shortage it trims under it.
+
+### Expected
+
+- In a session like 223314 (21.4 GB in RAM): little, as the floor of 18 GB sits under the working set; the
+  `ws-floor-20` preset (20 GB) is the one that binds there.
+- In a session like 222013 (14.7 GB in RAM, 10.8 GB of private out, hard-fault bursts): 3-5 GB more of the process
+  in RAM, and the bursts of hard faults should go, with the multi-hundred-ms frames they made.
+- Frame time: the window refreshes' faults on the title's private heaps and the copies' first runs, from the new
+  split. If the split shows most of the "out" as views in the books, the floor cannot help the refreshes, and the
+  1-3 ms hoped for on the submitting thread is not there; it can still help the hard-fault frames.
+
+### Next session
+
+Run `ab-test.ps1 -Variants base,ws-floor` (A-B-B-A), then `ws-floor-20` once, 10 minutes or more each, same route.
+Read, per variant:
+
+1. The new split in the window refresh line: if "views in the books alone" is most of the title memory out, the
+   refreshes were not faulting, and the floor is for the hard-fault frames only.
+2. The working-set line: page faults a frame (all, hard) and the working set against the floor. The floor works
+   if the working set stays at or over it and the faults a frame fall.
+3. The RAM line's "(.. MB in memory)" and the frame times' median and p99 (under 5 % is noise).
+4. Other programs: Task Manager's memory column for the browser and Discord before and after; whether the
+   launcher or the shell stall when switched to.
+
 ## Testing with the game
 
 1. Run the usual save and route twice, once with `VICTORY_MEMORY_MAP=1` and once without. Watch for a difference

@@ -159,6 +159,11 @@ fn watch_faults() {
     }
 }
 
+/// This process's hard faults since it began, asked now (`crate::wsfloor`'s line).
+pub(crate) fn process_hard_faults() -> Option<u64> {
+    hard_faults(&mut vec![0u64; 1 << 17])
+}
+
 /// This process's hard faults since it began.
 fn hard_faults(buffer: &mut Vec<u64>) -> Option<u64> {
     #[link(name = "ntdll")]

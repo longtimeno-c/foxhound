@@ -259,10 +259,12 @@ fn line_on() -> bool {
 }
 
 /// Starts the line's thread, once, if it is asked for, and the heap purge's
-/// ([`heap_purge_ms`]). Called by the sweep.
+/// ([`heap_purge_ms`]), and the working-set floor and its line
+/// (`crate::wsfloor`, `VICTORY_WS_FLOOR_MB`). Called by the sweep.
 pub(crate) fn start_line() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     start_heap_purge();
+    crate::wsfloor::start();
     if !line_on() {
         return;
     }

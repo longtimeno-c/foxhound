@@ -86,6 +86,9 @@ The new line confirms or refutes this.
    refreshes (about 1.5 us).
    - Title memory that the host has not mapped (a view kept in the runtime's books alone, `VICTORY_SOFT_VIEWS`)
      counts as out. That share is then an upper bound.
+   - Since 2026-12-07 (docs/memory-commit.md "Fifth round") the title's pages out are split: views in the books
+     alone (read from their pages, no fault, and left out of the fault estimate), section views, the title's
+     private heaps, and the share in runs taken for the first time.
 2. **`VICTORY_WINDOW_LOCK_MB=<n>`** (off by default; preset `window-lock` = 512).
    - After a window's refresh, the 64 KiB pages of its CPU side that the refresh copied into are locked in the
      working set with `VirtualLock`, up to n MB in all. A bit per page in the window marks what is locked, so a

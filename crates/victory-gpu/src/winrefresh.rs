@@ -42,8 +42,14 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 static T: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Since the last line: refreshes sampled, the copy's pages looked at and out of the working
-/// set, title memory's pages looked at and out of it.
-static WS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// set, title memory's pages looked at and out of it; of those out, views in the runtime's
+/// books alone (`VICTORY_SOFT_VIEWS`), section views (the title's physical pages, shared),
+/// and pages in a run taken for the first time (not a refresh of a page written since).
+static WS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Bit 15 of a `QueryWorkingSetEx` answer, valid or not: the page belongs to a section (shared
+/// memory: here the title's physical pages), not to the process alone.
+const SHARED: usize = 1 << 15;
 
 /// Bytes locked now, pages locked since the last line, and refusals since the start (over
 /// the budget, or the kernel said no).
@@ -99,7 +105,11 @@ pub(crate) fn whole(ns: u64, bytes: u64) {
 /// Before a window's runs are taken: one call in four, whether the first 4 KiB of each 64 KiB
 /// page they cover (at most 16) is in the working set, on the copy's side (`data`, which
 /// holds title memory from `start` on) and on title memory's. Title memory that the host has
-/// not mapped (a view in the runtime's books alone) counts as out.
+/// not mapped (a view in the runtime's books alone) counts as out, and is counted apart too:
+/// it is read from its pages (`crate::host::copy_mapped`), so its "out" is no fault. Of title
+/// memory's other pages out, those of sections (the physical pages; an alias the process has
+/// not touched through this address reads as out though the page is in RAM) and those in a
+/// run taken for the first time (a window new, or let go and made again) are counted apart.
 pub(crate) fn sample(data: *mut u8, start: usize, runs: &[(usize, usize, bool)]) {
     static TURN: AtomicU64 = AtomicU64::new(0);
     if runs.is_empty() || !TURN.fetch_add(1, Relaxed).is_multiple_of(4) {
@@ -107,8 +117,9 @@ pub(crate) fn sample(data: *mut u8, start: usize, runs: &[(usize, usize, bool)])
     }
     const MOST: usize = 16;
     let mut asked = [[0usize; 2]; 2 * MOST];
+    let mut first_copy = [false; MOST];
     let mut n = 0;
-    'runs: for &(from, to, _) in runs {
+    'runs: for &(from, to, known) in runs {
         let mut at = from;
         while at < to {
             if n == MOST {
@@ -116,6 +127,7 @@ pub(crate) fn sample(data: *mut u8, start: usize, runs: &[(usize, usize, bool)])
             }
             asked[n] = [data.wrapping_add(at - start) as usize, 0];
             asked[MOST + n] = [at, 0];
+            first_copy[n] = !known;
             n += 1;
             at = (at / PAGE + 1) * PAGE;
         }
@@ -124,11 +136,28 @@ pub(crate) fn sample(data: *mut u8, start: usize, runs: &[(usize, usize, bool)])
         let part = &mut asked[first..first + n];
         if query(part) { part.iter().filter(|a| a[1] & 1 == 0).count() as u64 } else { 0 }
     });
+    let soft = crate::watch::soft();
+    let (mut in_books, mut shared, mut first) = (0u64, 0u64, 0u64);
+    // (A question that failed counted nothing out, and its answers are not read.)
+    for (i, &[at, answer]) in asked[MOST..MOST + n].iter().enumerate().filter(|_| title_out > 0) {
+        if answer & 1 != 0 {
+            continue;
+        }
+        if soft.is_some_and(|soft| !(soft.runs)(at, 1).is_empty()) {
+            in_books += 1;
+            continue;
+        }
+        shared += u64::from(answer & SHARED != 0);
+        first += u64::from(first_copy[i]);
+    }
     WS[0].fetch_add(1, Relaxed);
     WS[1].fetch_add(n as u64, Relaxed);
     WS[2].fetch_add(copy_out, Relaxed);
     WS[3].fetch_add(n as u64, Relaxed);
     WS[4].fetch_add(title_out, Relaxed);
+    WS[5].fetch_add(in_books, Relaxed);
+    WS[6].fetch_add(shared, Relaxed);
+    WS[7].fetch_add(first, Relaxed);
 }
 
 /// `QueryWorkingSetEx` of `asked` (address, answer); bit 0 of an answer: in the working set.
@@ -251,21 +280,26 @@ pub(crate) fn line() -> Option<String> {
     Some(format_line(frames, t, ws, locked, budget()))
 }
 
-fn format_line(frames: u64, t: [u64; 7], ws: [u64; 5], locked: [u64; 3], budget: u64) -> String {
+fn format_line(frames: u64, t: [u64; 7], ws: [u64; 8], locked: [u64; 3], budget: u64) -> String {
     let f = frames as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / f;
     let share = |out: u64, of: u64| if of == 0 { 0.0 } else { out as f64 * 100.0 / of as f64 };
     let (copy_out, title_out) = (share(ws[2], ws[1]), share(ws[4], ws[3]));
-    // The 4 KiB pages taken a frame, times the share sampled out, at about 1 us a fault.
+    let in_books = share(ws[5], ws[3]);
+    let shared = share(ws[6], ws[3]);
+    let private = share(ws[4].saturating_sub(ws[5] + ws[6]), ws[3]);
+    // The 4 KiB pages taken a frame, times the share sampled out (views in the books alone
+    // are read from their pages: no fault), at about 1 us a fault.
     let pages = t[5] as f64 / 4096.0 / f;
-    let faults_ms = pages * (copy_out + title_out) / 100.0 * 1e-3;
+    let faults_ms = pages * (copy_out + title_out - in_books) / 100.0 * 1e-3;
     format!(
         "window refreshes per frame (title memory outside buffers): {:.0} pieces, {:.2} ms asking the watch and \
          planning, {:.2} ms taking {:.0} runs of {:.1} KB on average ({:.2} MB), {:.2} ms copying unwatched memory \
          whole ({:.2} MB); before taking ({:.0} refreshes sampled a frame), {:.0} % of the copy's pages and {:.0} % \
-         of title memory's were out of the working set: about {:.2} ms of faults at 1 us a 4 KiB page, more from \
-         the page file; locked pages (VICTORY_WINDOW_LOCK_MB={}): {} MB now, {:.1} pages of 64 KiB locked a frame, \
-         {} refused since the start",
+         of title memory's were out of the working set ({:.0} % views in the books alone, read from their pages; \
+         {:.0} % section views, the physical pages; {:.0} % the title's private heaps; {:.0} % in runs taken for the \
+         first time): about {:.2} ms of faults at 1 us a 4 KiB page, more from the page file; locked pages \
+         (VICTORY_WINDOW_LOCK_MB={}): {} MB now, {:.1} pages of 64 KiB locked a frame, {} refused since the start",
         t[0] as f64 / f,
         ms(t[1]),
         ms(t[2]),
@@ -277,6 +311,10 @@ fn format_line(frames: u64, t: [u64; 7], ws: [u64; 5], locked: [u64; 3], budget:
         ws[0] as f64 / f,
         copy_out,
         title_out,
+        in_books,
+        shared,
+        private,
+        share(ws[7], ws[3]),
         faults_ms,
         if budget == 0 { "unset".to_owned() } else { (budget >> 20).to_string() },
         locked[0] >> 20,
@@ -299,10 +337,18 @@ mod tests {
 
     #[test]
     fn the_line_reads_per_frame() {
-        let line = format_line(2, [20, 4_000_000, 10_000_000, 0, 10, 2 << 20, 0], [8, 32, 16, 32, 0], [0, 0, 0], 0);
+        let line = format_line(2, [20, 4_000_000, 10_000_000, 0, 10, 2 << 20, 0], [8, 32, 16, 32, 0, 0, 0, 0], [0, 0, 0], 0);
         assert!(line.contains("10 pieces"), "{line}");
         assert!(line.contains("2.00 ms asking"), "{line}");
         assert!(line.contains("50 % of the copy's pages"), "{line}");
+        // Title memory's pages out, split: a quarter in the books alone (no fault), an eighth
+        // section views, the rest the title's private heaps.
+        let line = format_line(1, [1, 0, 0, 0, 1, 4096 * 400, 0], [1, 32, 0, 32, 16, 8, 4, 2], [0, 0, 0], 0);
+        assert!(line.contains("50 % of title memory's were out of the working set (25 % views in the books alone"), "{line}");
+        assert!(line.contains("12 % section views"), "{line}");
+        assert!(line.contains("12 % the title's private heaps; 6 % in runs taken for the first time"), "{line}");
+        // 400 pages taken, a quarter of them faulting (half out, less the books' quarter).
+        assert!(line.contains("about 0.10 ms of faults"), "{line}");
         assert!(line.contains("VICTORY_WINDOW_LOCK_MB=unset"), "{line}");
     }
 
