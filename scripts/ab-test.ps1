@@ -224,6 +224,10 @@ $presets = [ordered]@{
     'file-buffered' = @{ VICTORY_FILE_BUFFERED = '1' }
     # docs/upstream-083.md (upstream 0433dc9, ad49c2d, d406463): file pieces read again into memory that still holds them complete at once
     'dstorage-same' = @{ VICTORY_DSTORAGE_SAME = '1' }
+    # docs/macbox-ports.md (macbox-gdk table_memo.rs, 6dc67af): table entries a list prepared already skipped while nothing they depend on changed
+    'table-memo'    = @{ VICTORY_TABLE_MEMO = '1' }
+    # the same switch counting and timing only (every entry prepared; the would-be skips checked): the A side for 'table-memo'
+    'table-memo-verify' = @{ VICTORY_TABLE_MEMO = 'verify' }
 }
 
 $repo = Split-Path $PSScriptRoot -Parent

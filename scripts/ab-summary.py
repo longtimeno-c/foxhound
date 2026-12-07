@@ -92,6 +92,16 @@ COUNTERS = [
      first, "mean", None),
     ("placed safe: refusals/frame", re.compile(r"VICTORY_PLACED_SAFE, per frame: (.*)"), placed_safe(1, 7), "mean", None),
     ("placed safe: waits/frame", re.compile(r"VICTORY_PLACED_SAFE, per frame: (.*)"), placed_safe(8, 9), "mean", None),
+    # docs/macbox-ports.md: list translation's processor time, and VICTORY_TABLE_MEMO's line
+    ("list translation (THIN), CPU ms/frame", re.compile(
+        r"list calls translated by threads of ours per frame \(VICTORY_THIN\): [\d.]+ in " + NUM + r" ms"), first,
+     "mean", True),
+    ("table entries looked up/frame", re.compile(r"VICTORY_TABLE_MEMO=\w+\): " + NUM + r" looked up"), first, "mean",
+     None),
+    ("table entries skipped or would be/frame", re.compile(r"VICTORY_TABLE_MEMO=\w+\): [\d.]+ looked up, " + NUM
+                                                          + r" stood as prepared"), first, "mean", None),
+    ("table entries, ms/frame (all threads)", re.compile(r"the entries took " + NUM + r" ms on all threads"), first,
+     "mean", True),
     # docs/card-buffers.md
     ("small card copies (count)", re.compile(r"small title buffers on the card \(below \d+ KiB; "
                                              r"VICTORY_CARD_BUFFERS_MIN_KB=\w+\): (\d+) copies"), first, "max", None),

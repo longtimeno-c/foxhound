@@ -3429,6 +3429,18 @@ impl HostHeap {
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
     }
 
+    /// Whether host slot `index` is made from the record the title has at
+    /// `handle` now and stays so: what [`HostHeap::mirror`] asks first,
+    /// without the lock (`crate::draw` `table_memo`, `VICTORY_TABLE_MEMO`).
+    pub(crate) fn quick_made_from(&self, index: u32, handle: u64) -> bool {
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let key = u64::from(generation) << 32 | u64::from(i);
+        tag == VIEW_TAG
+            && key != 0
+            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
     /// placed textures whose first level with memory changed since the
     /// last call ([`levels_changed`]), each from the view it was made

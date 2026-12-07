@@ -588,7 +588,14 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// Table entries this list prepared, while they stand
+    /// (`VICTORY_TABLE_MEMO`; empty without it).
+    memo: table_memo::Memo,
 }
+
+/// Table entries a list prepared already (`VICTORY_TABLE_MEMO`, after
+/// macbox-gdk).
+pub(crate) mod table_memo;
 
 impl Drop for State {
     fn drop(&mut self) {
@@ -618,6 +625,7 @@ impl State {
             crate::descriptor::release_dynamic_batch(self.dynamic.drain(..));
         }
         self.fresh_tables.clear();
+        self.memo.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1579,6 +1587,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
+        self.memo.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = false;
@@ -4907,8 +4916,9 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool, memo: table_memo::Mode) {
+        use table_memo::{Look, Mode, at};
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -4918,14 +4928,73 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // `VICTORY_TABLE_MEMO`: nothing to do if it stands as this list
+        // prepared it.
+        let tested_before = TESTED_DEPTH.get();
+        let looked = if memo == Mode::Off {
+            None
+        } else if table_memo::kept_kind(u.kind) {
+            let now = table_memo::Now {
+                // SAFETY: a descriptor slot of a live title heap (its heap
+                // was found).
+                bytes: unsafe { (handle as *const [u64; 4]).read_unaligned() },
+                kind: u.kind,
+                epoch: list.epoch(),
+                frame: crate::frame::current(),
+                tested: tested_before.0,
+                made_from: host.quick_made_from(index, handle),
+            };
+            let look = self.memo.look(handle, &now);
+            table_memo::add(at::LOOKUPS, 1);
+            match look {
+                Look::Stands { depth } => {
+                    table_memo::add(at::STANDS, 1);
+                    if memo == Mode::Skip {
+                        if depth {
+                            TESTED_DEPTH.set((tested_before.0, true));
+                        }
+                        return;
+                    }
+                }
+                Look::Prepare(why) => table_memo::add(table_memo::place(why), 1),
+            }
+            // What this entry's view reads of the tested depth target, apart.
+            TESTED_DEPTH.set((tested_before.0, false));
+            let _ = crate::residency::take_staging_deferred();
+            Some((now, look))
+        } else {
+            table_memo::add(at::OTHER_KIND, 1);
+            None
+        };
+        let mut kept = false;
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            kept = readable_kept(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
             }
+        }
+        if let Some((now, look)) = looked {
+            let depth = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((tested_before.0, tested_before.1 || depth));
+            let epoch = list.epoch();
+            if let Look::Stands { depth: was } = look {
+                // (`verify`: it was prepared anyway.)
+                if epoch != now.epoch {
+                    table_memo::add(at::VERIFY_EPOCH, 1);
+                }
+                if depth != was {
+                    table_memo::add(at::VERIFY_DEPTH, 1);
+                }
+            }
+            // An upload put off for want of staging memory is asked again.
+            let kept = kept && !crate::residency::take_staging_deferred();
+            if !kept {
+                table_memo::add(at::NOT_KEPT, 1);
+            }
+            self.memo.prepared(handle, &now, epoch, depth, kept);
         }
     }
 
@@ -4962,11 +5031,17 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        let memo = table_memo::mode();
+        let started = (memo != table_memo::Mode::Off && !plan.direct.is_empty()).then(std::time::Instant::now);
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                self.table_entry(list, &group.entries[e], compute, memo);
             }
+        }
+        if let Some(started) = started {
+            table_memo::add(table_memo::at::NANOS, started.elapsed().as_nanos() as u64);
+            table_memo::add(table_memo::at::LOOPS, 1);
         }
         let mut made = Few::default();
         for group in &plan.groups {
@@ -6261,7 +6336,15 @@ impl RecordHash {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    let _ = readable_kept(list, kind, view);
+}
+
+/// As [`readable`]; false if what it did for `view` must be done at each
+/// read (a texture whose memory another texture holds: copied each time),
+/// for `VICTORY_TABLE_MEMO`.
+fn readable_kept(list: &HostList, kind: ResourceType, view: &View) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
+    let mut kept = true;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
@@ -6289,8 +6372,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let alias = crate::resource::alias_of(*resource as This);
+            kept = alias.is_none();
+            let aliased = alias.is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             let copy = crate::resource::host_copy(*resource as This);
             if !aliased
                 && let Some(t) = copy.as_deref()
@@ -6346,6 +6430,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         _ => {}
     }
+    kept
 }
 
 /// The pixel shaders whose draws get their slots listed

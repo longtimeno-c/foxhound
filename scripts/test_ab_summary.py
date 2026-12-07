@@ -57,6 +57,8 @@ SENDER = rust_format("host.rs", "the thread that sends prepared submissions, per
 CARD_STEPS = rust_format("host/card_steps.rs", "steps done on the card instead of waiting")
 GUARDS = rust_format("host/card_steps.rs", "VICTORY_PLACED_READS guards, per frame")
 SAFE = rust_format("host/card_steps.rs", "VICTORY_PLACED_SAFE, per frame")
+THIN = rust_format("list/thin.rs", "list calls translated by threads of ours per frame")
+TABLE_MEMO = rust_format("draw/table_memo.rs", "table entries read where the title has them")
 CARD_SMALL = rust_format("card_small.rs", "small title buffers on the card (below {}")
 CARD_COPIES = rust_format("host.rs", "host copies in the card's memory: {}")
 
@@ -97,6 +99,8 @@ def run_log(variant, run, frame_ms, submitting_ms, vram_mib, colour=False, heade
         out.append(line(s, "victory_gpu::benchmark", "submission sample frame=%d frames=30 fps=29.9 "
                         "draws_per_frame=6000 submit_cpu_ms_per_frame=%.3f gpu_wait_ms_per_frame=1.5" % (
                             s * 30, submitting_ms), colour))
+        out.append(line(s, "victory_gpu::list::thin", fill(THIN, 60000, "400.0", "200.0", "350.0"), colour))
+        out.append(line(s, "victory_gpu::host", fill(TABLE_MEMO, 1, 50000, 40000, "80.0", 5000, 100, 3000, 500, 0, 1400, 200, 300), colour))
         if s % 5 == 0:
             out.append(line(s, "victory_gpu::host", fill(CARD_COPIES, 5000, 400, 300, "2.5", 120, 40, 2, "0.1", "0.5",
                                                          "0.2"), colour))
@@ -128,6 +132,8 @@ class AbSummaryTest(unittest.TestCase):
         for label, *_ in ab.COUNTERS:
             self.assertTrue(run.values[label], "no line matched: " + label)
         self.assertAlmostEqual(run.values["placed reads: guard refusals/frame"][0], 0.30)
+        self.assertAlmostEqual(run.values["list translation (THIN), CPU ms/frame"][0], 400.0)
+        self.assertAlmostEqual(run.values["table entries skipped or would be/frame"][0], 40000)
         self.assertAlmostEqual(run.values["placed safe: refusals/frame"][0], 0.06)
         self.assertAlmostEqual(run.values["placed safe: waits/frame"][0], 0.15)
         self.assertEqual(run.values["small card copies (count)"][0], 3900)
