@@ -272,12 +272,21 @@ mod tests {
     }
 
     /// A soft floor can be set on this PC without a privilege beyond a user's, and is read back.
-    /// (It is only ever raised here, and kept: other tests lock pages against the minimum.)
+    /// The process's limits and flags as they were are put back at the end, whether the test
+    /// passed or not: the other tests in this binary share the process.
     #[test]
     fn a_soft_floor_is_set_and_read_back() {
         use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        let (min, max, _) = limits().expect("limits");
+        struct Restore(usize, usize, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: our own process; the sizes and flags it had.
+                unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), self.0, self.1, self.2) };
+            }
+        }
+        let (min, max, flags) = limits().expect("limits");
+        let _restore = Restore(min, max, flags);
         let floor = min + STEP as usize;
         // SAFETY: our own process; sizes only.
         let set = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), floor, max.max(floor + (64 << 20)), MIN_SOFT | MAX_SOFT) } != 0;
