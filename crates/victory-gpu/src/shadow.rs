@@ -2147,6 +2147,11 @@ fn wide_threads() -> usize {
     })
 }
 
+/// [`wide_threads`], for the host's spreading of a flush's refreshes.
+pub(crate) fn wide_count() -> usize {
+    wide_threads()
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -2420,50 +2425,6 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
                         break;
                     }
                     work(i);
-                }
-            }) as Job
-        })
-        .collect();
-    wide(jobs);
-}
-
-/// Calls `first` on `0..first_n` (one item per claim) and `second` on
-/// `0..second_n` in slices of `chunk`, across the kept threads and this one.
-pub(crate) fn wide_chunks(
-    first_n: usize,
-    first: impl Fn(usize) + Send + Sync + 'static,
-    second_n: usize,
-    chunk: usize,
-    second: impl Fn(usize, usize) + Send + Sync + 'static,
-) {
-    let chunk = chunk.max(1);
-    let jobs_needed = first_n + second_n.div_ceil(chunk);
-    if jobs_needed == 0 {
-        return;
-    }
-    let next_first = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let next_second = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let first = Arc::new(first);
-    let second = Arc::new(second);
-    let threads = (wide_threads() + 1).min(jobs_needed);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next_first, next_second) = (next_first.clone(), next_second.clone());
-            let (first, second) = (first.clone(), second.clone());
-            Box::new(move || {
-                loop {
-                    let i = next_first.fetch_add(1, Ordering::Relaxed);
-                    if i >= first_n {
-                        break;
-                    }
-                    first(i);
-                }
-                loop {
-                    let start = next_second.fetch_add(chunk, Ordering::Relaxed);
-                    if start >= second_n {
-                        break;
-                    }
-                    second(start, (start + chunk).min(second_n));
                 }
             }) as Job
         })

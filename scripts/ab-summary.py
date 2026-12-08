@@ -111,6 +111,15 @@ COUNTERS = [
         r"taking and recording what goes up to card sides " + NUM + r" ms"), first, "mean", True),
     ("card copies: MB sent up/frame", re.compile(r"host copies in the card's memory: .*?per frame:\s+" + NUM
                                                  + r" MB sent up"), first, "mean", None),
+    # docs/cpu3.md "Refreshes known to copy nothing": the flushes spread over the threads (VICTORY_REFRESH_SIEVE)
+    ("refreshes, all lists' steps, ms/frame", re.compile(r"in the lists' steps \(refreshes " + NUM + r" in"), first, "mean",
+     True),
+    ("refresh flushes wide, ms/frame", re.compile(r"refresh flushes on several threads per frame \(VICTORY_REFRESH_SIEVE=\w+\): "
+                                                  r"[\d.]+ flushes, " + NUM + r" ms"), first, "mean", True),
+    ("  of it after the last piece, ms", re.compile(r"refresh flushes on several threads .*? ms on the submitting thread, "
+                                                    + NUM + r" ms of it after"), first, "mean", True),
+    ("  spread evenly would be, ms", re.compile(r"refresh flushes on several threads .*?\(or the longest piece\) " + NUM
+                                                + r" ms"), first, "mean", None),
 ]
 
 

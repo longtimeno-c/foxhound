@@ -112,3 +112,110 @@ in a split no line gave until now.
 city drive of docs/city-drops.md. Compare the preparing line's "asking the write watch" and the new line's
 "the kernel ... ms". Under 5 % is noise. Read the new line in `base` before anything else: it decides which part
 of the asking to work on next.
+
+## Refreshes known to copy nothing (2026-12-07)
+
+The question: the preparing line says that of some 12,600 pieces a frame in the city, about 11,800 are known to copy
+nothing, and the refreshes take 17.6-21.8 ms of the submitting thread. Is the time in those pieces?
+
+### Where the time goes
+
+From the code (`host.rs` `Batch::refresh_found` / `flush_all`, `shadow.rs` `Shadow::nothing_new_in`, `watch.rs`
+`nothing_new_min` / `nothing_new_in`) and the logs `foxhound-20261203-124258.log` (city, 12:49:33-39) and
+`foxhound-20261207-222013.log` (build a59354b, 22:25-22:26):
+
+- **Where the pieces go.** 11,964 of the 12,590 pieces a frame (124258) are in flushes of more than 256: a
+  submission's refreshes in front of its steps (`VICTORY_JOIN_PARTS=8` turns on `refresh_front`), about 18 a frame,
+  some 700 pieces each. Those are looked at on the kept threads, not by the submitting thread, in slices of 128
+  (`VICTORY_REFRESH_MIN=1`, 32 without). Each slice takes the journal's read lock once. The other 25-27 flushes are
+  small; they are looked at on the submitting thread (about 600 pieces a frame).
+- **What a piece known to copy nothing costs.** For each such piece: a look at the copy's pending ranges, the
+  published bits of its blocks, a lookup in the journal (a hash for up to 8 pages, a B-tree range above), and,
+  without `min_taken`, the copy's `copied` lock. Nothing is allocated, hashed or asked of the kernel. That is
+  estimated at 0.1-0.3 us a piece, so 1-3.5 ms of all threads' time a frame, a fraction of a millisecond on the
+  submitting thread. This is not measured; the new line below measures it ("ms looking at").
+- **What the rest costs.** The 800-1,300 pieces that are refreshed take 42 ms of thread time a frame in the city
+  (the card-buffers line: windows 25.0 ms in 338 calls, big buffers 10.3 in 36, small 6.9 in 934; 222013 the same:
+  22-32 ms windows, 12 ms big, 5-6 ms small). With the textures due in the same flushes (the texture line: 17-22
+  ms of all threads, part of it here), that is 45-60 ms of work for 7 threads (6 kept + the submitting one). Spread
+  evenly it would take 7-9 ms; the submitting thread waits 17.6-21.8 ms.
+- **So about 10 ms of the "refreshes" is threads waiting, not work.** The likely cause is how the work is cut. A
+  submission's ~700 pieces make 5-6 slices for 7 threads. The 60-70 pieces of a submission that do copy something
+  stay in the slice where they were found: one slice holding a big buffer (300 us) and a few windows (75 us each)
+  sets the flush's length, while the other threads have nothing left. Three other parts can't be told apart in the
+  logs: queue delay behind other work on the kept threads (plan-ahead folds), the threads' wake-up, and waits for
+  the journal's lock.
+- **The flushes.** 42-48 a frame in the city: about 18 front flushes and 25-30 small ones (`title_written`, the
+  ends of submissions), plus about 300 single refreshes before shader writes (`flush_one`, 0.4-0.8 ms). Each wide
+  flush wakes the kept threads, which spin while a submission is prepared, so a flush costs little by itself.
+- **Nothing to decide once per frame.** A piece's "nothing" depends on the submission's own asking, which is new in
+  every submission, and on the copy's stamps. It can't be carried across submissions without a page-to-copy index
+  in the journal. What is per piece is already cheap.
+- **A lead outside this question (222013):** in the menu-like seconds at 30 fps (9 flushes of 11,000 pieces, 10,800
+  known to copy nothing, 5-6 ms of refreshes), the windows' "asking the watch and planning" stays at 14-15 ms a
+  frame of thread time for only 100 window pieces: about 145 us a piece, against 43 us in the city. That cost
+  doesn't follow the pieces. It is probably the hold of the asked range (`Asking::hold`) or the guards, and is worth
+  a timeline.
+
+### What was built
+
+1. **A line, every build:** "refresh flushes on several threads per frame (VICTORY_REFRESH_SIEVE=...)"
+   (`host/sieve.rs`, after the preparing line). Per frame it gives:
+   - the wide flushes and the submitting thread's ms in them;
+   - **the ms after the last piece was handed out** (the tail: the wait for pieces still being done);
+   - all threads' busy ms, split into looking at pieces (with how many and how many were known to copy nothing,
+     and the ms waiting for the journal's lock), refreshing copies, and bringing textures up to date;
+   - how many kept threads joined a flush, and how late;
+   - what the flushes would take spread evenly over the threads, or the longest single piece if that is more;
+   - the pieces of the small flushes looked at on the submitting thread, and their ms.
+
+   Its cost is one clock pair per slice of 128 and one per piece refreshed (about 1,300 a frame). If "after the
+   last piece" is most of the flush and "spread evenly" far under it, the cut below helps. If "ms looking at" or
+   "waiting for the journal's lock" is large, the pieces known to copy nothing are the cost after all.
+2. **`VICTORY_REFRESH_SIEVE=1`** (off by default; preset `refresh-sieve`).
+   - The slices are looked at as before, under the same takes of the journal.
+   - The pieces found to need their refresh go into a list the threads share. Every thread, the submitting one
+     too, takes them one at a time once the slices are looked at (textures first, as before).
+   - What is copied doesn't change: the same question leaves the same pieces out, and the others are refreshed by
+     the same `Shadow::update`, each once. Only the thread that does a piece, and when, changes.
+   - Old order and new: a piece can be looked at after another copy of the same memory was refreshed, or before.
+     Both orders already happened between slices on different threads.
+   - **`=verify`** does the same and counts, per piece, that it was left out or refreshed exactly once. The line
+     shows "pieces not done exactly once", which must be 0.
+3. **Tests.**
+   - `host::sieve::tests::every_kept_piece_is_done_once_in_every_mode`: random flushes, slices and textures, every
+     mode. Each texture is done once, each piece is looked at once, each kept piece is refreshed once, and no piece
+     left out is refreshed.
+   - `host::refresh_tests::the_sieve_copies_what_the_slices_copied`: two sets of 320 card copies over their own
+     title memory, written alike (write-watched and view memory), refreshed in flushes of more than 256, the old
+     way and the new. Over 40 rounds both sets hold the same bytes, which are title memory's, and the same pages
+     go up to their card sides. (In its first form both sets shared title memory. That failed in the old way
+     alone: card copies of the same addresses share what went up.)
+   - `host::sieve::tests::slow_copies_in_one_slice` (ignored; `cargo test --release -p victory-gpu --lib
+     slow_copies -- --ignored --nocapture`): 700 pieces, 26 of 200 us, 12 of them in the first slice. The old way
+     takes 2.82 ms, the new 0.81 ms (5700X3D, 7 threads).
+4. `shadow::wide_chunks` is gone. Its one user is now `host::sieve::run`, which does the same in `Mode::Off`.
+
+### Expected gain
+
+Up to the line's "after the last piece was handed out", less "spread evenly". From the numbers above, about 10 ms
+of the city's 17.6-21.8 ms is threads waiting. The part that comes from how the work is cut, which the switch
+removes, is guessed at half or more: **2-6 ms of the submitting thread in the city, under 1 ms in ordinary scenes**
+(fewer copies to spread). The switch can't remove a single long piece (the longest is in the line), queue delay
+behind other work, or the time the windows really take. For those, see the lead above and docs/window-refresh.md.
+
+### How to test
+
+`.\scripts\ab-test.ps1 -Exe <game> -Variants base,refresh-sieve`, A-B-B-A, in the city drive of
+docs/city-drops.md. Read in `base` first:
+
+- the new line's "after the last piece was handed out" against "spread evenly";
+- its "ms looking at" and "waiting for the journal's lock".
+
+Then compare:
+
+- the preparing line's "refreshes ... in N flushes";
+- the new line's ms on the submitting thread;
+- the frame times.
+
+Under 5 % is noise. Run `VICTORY_REFRESH_SIEVE=verify` once and check that "pieces not done exactly once" is 0.

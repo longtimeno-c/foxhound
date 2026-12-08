@@ -4956,6 +4956,7 @@ mod ro_found;
 pub(crate) mod present_aside;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
+mod sieve;
 mod sweep;
 use sweep::sweep;
 pub(crate) use sweep::aside as sweep_aside;
@@ -9853,6 +9854,7 @@ fn submit_split_line(frames: f64) {
         ms[15],
     );
     plan::line(frames);
+    sieve::line(frames);
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
@@ -10195,6 +10197,39 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 #[cfg(test)]
 mod written_spans_tests;
 
+/// Refreshes of copies: the copy, from, to.
+type Refreshes = Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>;
+
+/// A flush's refreshes (and the textures `due` with them) on the kept threads
+/// and this one ([`sieve::run`], spread as `VICTORY_REFRESH_SIEVE` says);
+/// with `many`, those known to copy nothing are found there and left out.
+fn refresh_spread(due: Vec<std::sync::Arc<crate::texture::Staging>>, pieces: Refreshes, many: bool) {
+    let pieces = std::sync::Arc::new(pieces);
+    let (looked, done) = (pieces.clone(), pieces.clone());
+    sieve::run(
+        sieve::mode(),
+        due.len(),
+        move |i| due[i].refresh(),
+        pieces.len(),
+        many,
+        if crate::shadow::refresh_min() { 128 } else { 32 },
+        move |start, end, kept| {
+            let waited = std::time::Instant::now();
+            let j = (!journal_short()).then(crate::watch::read_journal);
+            sieve::journal_waited(waited.elapsed());
+            for (i, (shadow, from, to)) in looked[start..end].iter().enumerate() {
+                if !nothing_new_with(shadow, j.as_ref(), *from, *to - *from) {
+                    kept.push(start + i);
+                }
+            }
+        },
+        move |i| {
+            let (shadow, from, to) = &done[i];
+            Batch::update(shadow, *from, *to);
+        },
+    );
+}
+
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
 /// lists name them).
@@ -10470,10 +10505,12 @@ impl Batch {
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
+            let looked = std::time::Instant::now();
             {
                 let j = (!journal_short()).then(crate::watch::read_journal);
                 spans.retain(|(shadow, from, to)| !nothing_new_with(shadow, j.as_ref(), *from, *to - *from));
             }
+            sieve::small(all, looked.elapsed());
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = !crate::watch::kept() && spans.len() > 1;
@@ -10482,40 +10519,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_chunks(
-            due.len(),
-            move |i| due[i].refresh(),
-            spans.len(),
-            if crate::shadow::refresh_min() { 128 } else { 32 },
-            move |start, end| {
-                let mut need = [0usize; 128];
-                let mut need_len = 0usize;
-                let mut skipped = 0u64;
-                if many {
-                    let j = (!journal_short()).then(crate::watch::read_journal);
-                    for (offset, (shadow, from, to)) in spans[start..end].iter().enumerate() {
-                        if nothing_new_with(shadow, j.as_ref(), *from, *to - *from) {
-                            skipped += 1;
-                        } else {
-                            need[need_len] = start + offset;
-                            need_len += 1;
-                        }
-                    }
-                } else {
-                    for idx in start..end {
-                        need[need_len] = idx;
-                        need_len += 1;
-                    }
-                }
-                if skipped > 0 {
-                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                }
-                for &idx in &need[..need_len] {
-                    let (shadow, from, to) = &spans[idx];
-                    Self::update(shadow, *from, *to);
-                }
-            },
-        );
+        refresh_spread(due, spans, many);
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -10651,6 +10655,7 @@ impl Batch {
                 let j = (!journal_short()).then(crate::watch::read_journal);
                 self.refreshes.retain(|(shadow, from, to)| !nothing_new_with(shadow, j.as_ref(), *from, *to - *from));
             }
+            sieve::small(all, started.elapsed());
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
@@ -10678,40 +10683,7 @@ impl Batch {
             if light {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let many = refreshes.len() > FEW;
-                crate::shadow::wide_chunks(
-                    0,
-                    |_| {},
-                    refreshes.len(),
-                    if crate::shadow::refresh_min() { 128 } else { 32 },
-                    move |start, end| {
-                        let mut need = [0usize; 128];
-                        let mut need_len = 0usize;
-                        let mut skipped = 0u64;
-                        if many {
-                            let j = (!journal_short()).then(crate::watch::read_journal);
-                            for (offset, (shadow, from, to)) in refreshes[start..end].iter().enumerate() {
-                                if nothing_new_with(shadow, j.as_ref(), *from, *to - *from) {
-                                    skipped += 1;
-                                } else {
-                                    need[need_len] = start + offset;
-                                    need_len += 1;
-                                }
-                            }
-                        } else {
-                            for idx in start..end {
-                                need[need_len] = idx;
-                                need_len += 1;
-                            }
-                        }
-                        if skipped > 0 {
-                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                        }
-                        for &idx in &need[..need_len] {
-                            let (shadow, from, to) = &refreshes[idx];
-                            Self::update(shadow, *from, *to);
-                        }
-                    },
-                );
+                refresh_spread(Vec::new(), refreshes, many);
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
@@ -13227,6 +13199,112 @@ mod refresh_tests {
                     std::slice::from_raw_parts(*at as *const u8, *n) == std::slice::from_raw_parts(data.add(at - start), *n)
                 };
                 assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}", byte(*at));
+            }
+        }
+    }
+
+    /// `VICTORY_REFRESH_SIEVE`: flushes of more than 256 copies, looked at on
+    /// the threads, refreshed the way it was and the new way, into two sets of
+    /// copies, each of its own title memory, which is written alike. (Card
+    /// copies of the same addresses share what went up, so the sets can't
+    /// share title memory.) After every round both sets hold the same bytes,
+    /// which are title memory's in the ranges refreshed, and in both every
+    /// byte that changed went up to the card side. (Which pages go up beside
+    /// them isn't compared: with the other tests asking the write watch at the
+    /// same time, the old way alone sometimes sends one more 4 KiB page of
+    /// unchanged bytes in the set refreshed first; a page more is only bytes.)
+    #[test]
+    fn the_sieve_copies_what_the_slices_copied() {
+        use super::sieve::{FORCED, Mode};
+        // Apart from the write watch's own tests: its 80 flushes of 300 copies
+        // beside them made one of `watch::many_askers_tests` fail in 2 of 5
+        // full runs (none in 6 without this test).
+        let _apart = crate::watch::one_at_a_time();
+        let mut random = Random(0x0BAD_5EED_F00D_CAFE);
+        const LEN: usize = 24 * PAGE;
+        const COPIES: usize = 320;
+        // Per set: write-watched memory and a view.
+        let regions = [[title(LEN, false), title(LEN, true)], [title(LEN, false), title(LEN, true)]];
+        let mut sets: [Vec<(Arc<Shadow>, *mut u8)>; 2] = [Vec::new(), Vec::new()];
+        for i in 0..COPIES {
+            let from = random.below(LEN - 4096);
+            let len = 1 + random.below((LEN - from).min(3 * PAGE));
+            for (set, regions) in sets.iter_mut().zip(&regions) {
+                let data = memory(len);
+                set.push((Shadow::unbacked((regions[i % 2] + from) as u64, data, len as u64, true), data));
+            }
+        }
+        let byte = |at: usize| unsafe { (at as *const u8).read_volatile() };
+        for round in 0..40 {
+            for _ in 0..random.below(12) {
+                let (kind, at) = (random.below(2), random.below(LEN - 64));
+                for i in 0..1 + random.below(60) {
+                    let value = random.below(256) as u8;
+                    for regions in &regions {
+                        // SAFETY: the test's own title memory.
+                        unsafe { ((regions[kind] + at + i) as *mut u8).write_volatile(value) };
+                    }
+                }
+            }
+            // The same ranges for both sets; most of them as nothing changed.
+            let mut picked = Vec::new();
+            for i in 0..COPIES {
+                if random.below(8) == 0 {
+                    continue;
+                }
+                let (start, len) = sets[0][i].0.span();
+                let from = if random.below(2) == 0 { 0 } else { random.below(len as usize) };
+                let n = 1 + random.below(len as usize - from);
+                picked.push((i, start as usize + from, n));
+            }
+            // What each picked copy held before.
+            let before: Vec<[Vec<u8>; 2]> = picked
+                .iter()
+                .map(|&(i, ..)| {
+                    std::array::from_fn(|k| {
+                        let (copy, data) = &sets[k][i];
+                        // SAFETY: the copy's own memory, its length.
+                        unsafe { std::slice::from_raw_parts(*data, copy.span().1 as usize).to_vec() }
+                    })
+                })
+                .collect();
+            for (set, mode) in sets.iter().zip([Mode::Off, Mode::On]) {
+                FORCED.set(Some(mode));
+                // (`picked` is in set 0's addresses: the same offset in this set's copy.)
+                let ranges: Vec<_> = picked
+                    .iter()
+                    .map(|&(i, at, n)| (set[i].0.clone(), at - sets[0][i].0.span().0 as usize + set[i].0.span().0 as usize, n))
+                    .collect();
+                submission(&ranges, 1);
+                FORCED.set(None);
+            }
+            for ((i, from, n), before) in picked.iter().zip(&before) {
+                let [(a, a_data), (b, b_data)] = [&sets[0][*i], &sets[1][*i]];
+                let (start, len) = b.span();
+                // The range in set 1's title memory.
+                let at = from - sets[0][*i].0.span().0 as usize + start as usize;
+                // SAFETY: the copies' own memory, `len` bytes each, and title memory.
+                unsafe {
+                    let (a_bytes, b_bytes) =
+                        (std::slice::from_raw_parts(*a_data, len as usize), std::slice::from_raw_parts(*b_data, len as usize));
+                    assert!(a_bytes == b_bytes, "round {round}: copy {i} differs between the ways");
+                    let title = std::slice::from_raw_parts(at as *const u8, *n);
+                    assert!(title == &b_bytes[at - start as usize..][..*n], "round {round}: copy {i} not title memory; {}", byte(at));
+                }
+                for (k, (copy, data)) in [(a, a_data), (b, b_data)].into_iter().enumerate() {
+                    let up = copy.take_dirty();
+                    // SAFETY: as above.
+                    let now = unsafe { std::slice::from_raw_parts(*data, len as usize) };
+                    if before[k].as_slice() == now {
+                        continue;
+                    }
+                    for (at, (was, is)) in before[k].iter().zip(now).enumerate() {
+                        assert!(
+                            was == is || up.iter().any(|&(f, t)| f <= at && at < t),
+                            "round {round}: copy {i} of set {k}: byte {at} changed and didn't go up ({up:?})"
+                        );
+                    }
+                }
             }
         }
     }

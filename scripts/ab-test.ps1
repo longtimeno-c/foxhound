@@ -178,6 +178,8 @@ $presets = [ordered]@{
     'ask-walls'     = @{ VICTORY_ASK_WALLS = '1' }
     # docs/window-refresh.md: the windows' CPU-side pages a refresh copied into kept in the working set, up to 512 MB
     'window-lock'   = @{ VICTORY_WINDOW_LOCK_MB = '512' }
+    # docs/cpu3.md: a flush's refreshes that copy something taken one at a time by whichever thread is free, not by slices of 128
+    'refresh-sieve' = @{ VICTORY_REFRESH_SIEVE = '1' }
     # docs/pr-candidates.md (#301): empty-EXEC skips kept in front of loops that test an inactive lane (a hang fix; retranslates)
     'exec-lane-guard' = @{ VICTORY_EXEC_LANE_GUARD = '1' }
     # docs/pr-candidates.md (#336): compressed textures not there yet show the neutral texture, not zeros (green flashes)

@@ -61,6 +61,7 @@ THIN = rust_format("list/thin.rs", "list calls translated by threads of ours per
 TABLE_MEMO = rust_format("draw/table_memo.rs", "table entries read where the title has them")
 CARD_SMALL = rust_format("card_small.rs", "small title buffers on the card (below {}")
 CARD_COPIES = rust_format("host.rs", "host copies in the card's memory: {}")
+SIEVE = rust_format("host/sieve.rs", "refresh flushes on several threads per frame (VICTORY_REFRESH_SIEVE={})")
 
 
 def run_log(variant, run, frame_ms, submitting_ms, vram_mib, colour=False, header=True, benchmark=True):
@@ -81,6 +82,9 @@ def run_log(variant, run, frame_ms, submitting_ms, vram_mib, colour=False, heade
                                                              "%.1f" % ms, n if ms > 50 else 0, n if ms > 100 else 0),
                         colour))
         out.append(line(s, "victory_gpu::host", fill(PREPARING, "%.1f" % (submitting_ms if s >= 10 else 99.0)), colour))
+        out.append(line(s, "victory_gpu::host::sieve", fill(SIEVE, "unset", "18.0", "17.6", "9.5", "45.0", "2.0", 12000, 11000,
+                                                             "0.30", "40.0", 1000, "3.0", 20, "5.5", 40, 7, "6.43", 600,
+                                                             "0.20", ""), colour))
         out.append(line(s, "victory_gpu::host", fill(PRELUDES, 40, "2.0", 0, "0.0", "off"), colour))
         out.append(line(s, "victory_gpu::host", fill(SENDER, "12.0", "6.5", "1.0", "0.4"), colour))
         out.append(line(s, "victory_gpu::host::card_steps", fill(CARD_STEPS, 2, "0.10", "0.20", "1.0", "3.0", 0,
@@ -138,6 +142,9 @@ class AbSummaryTest(unittest.TestCase):
         self.assertAlmostEqual(run.values["placed safe: waits/frame"][0], 0.15)
         self.assertEqual(run.values["small card copies (count)"][0], 3900)
         self.assertEqual(run.values["sending thread worked, ms/frame"][0], 6.5)
+        self.assertAlmostEqual(run.values["refresh flushes wide, ms/frame"][0], 17.6)
+        self.assertAlmostEqual(run.values["  of it after the last piece, ms"][0], 9.5)
+        self.assertAlmostEqual(run.values["  spread evenly would be, ms"][0], 6.43)
         self.assertEqual(run.values["on the GPU (frame line), ms/frame"][0], 40.0)
         self.assertEqual(run.values["draws per frame"][0], 6000)
         self.assertEqual(run.values["preludes by submitting thread, ms"][0], 2.0)
