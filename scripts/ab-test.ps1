@@ -229,6 +229,8 @@ $presets = [ordered]@{
     'streaming-fixes' = @{ VICTORY_PARTLY_CLAMP = '1'; VICTORY_STALE_TEXTURES = 'apart'; VICTORY_FLIP_REQUEUE = '1'; VICTORY_NEUTRAL_ALPHA = '127'; VICTORY_NEUTRAL_ALL_KINDS = '1'; VICTORY_GONE_NEUTRAL = '1' }
     # docs/upstream-083.md (upstream 9bdf3f9): the title's read-only files read through Windows' file cache (loading time)
     'file-buffered' = @{ VICTORY_FILE_BUFFERED = '1' }
+    # docs/splash.md "Reading ahead": the pieces of files the last boot read in its first 60 s read ahead into the file cache (run scripts\cold-cache.ps1 before each run for a cold boot)
+    'prefetch'      = @{ VICTORY_FILE_BUFFERED = '1'; VICTORY_PREFETCH = 'auto'; VICTORY_READ_STATS = '1' }
     # docs/upstream-083.md (upstream 0433dc9, ad49c2d, d406463): file pieces read again into memory that still holds them complete at once
     'dstorage-same' = @{ VICTORY_DSTORAGE_SAME = '1' }
     # docs/macbox-ports.md (macbox-gdk table_memo.rs, 6dc67af): table entries a list prepared already skipped while nothing they depend on changed

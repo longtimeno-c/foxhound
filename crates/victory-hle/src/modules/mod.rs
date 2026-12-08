@@ -30,6 +30,8 @@ pub mod media;
 #[cfg(windows)]
 pub mod net;
 #[cfg(windows)]
+pub mod prefetch;
+#[cfg(windows)]
 pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;

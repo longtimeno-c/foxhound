@@ -275,6 +275,11 @@ pub fn run(
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
+    // The parts of its files the boot reads, read ahead into the file cache
+    // (VICTORY_PREFETCH, off by default: crates/victory-hle/src/modules/prefetch.rs).
+    if victory_hle::modules::prefetch::wanted() {
+        victory_hle::modules::prefetch::start(cfg.cache_subdir("prefetch")?, title_dir, title.id);
+    }
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,

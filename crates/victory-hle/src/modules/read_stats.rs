@@ -114,17 +114,22 @@ pub(crate) fn add(file: &Named, len: u64, nanos: u64) {
 
 /// A `ReadFile` of `len` bytes through the title's `handle` that took `nanos`.
 pub(crate) fn add_handle(handle: *mut std::ffi::c_void, len: u64, nanos: u64) {
+    if let Some(named) = name_of(handle) {
+        add(&named, len, nanos);
+    }
+}
+
+/// The file the title's `handle` reads, named at its first read (also for
+/// `VICTORY_PREFETCH`).
+pub(crate) fn name_of(handle: *mut std::ffi::c_void) -> Option<Named> {
     static NAMES: Mutex<Option<HashMap<usize, Option<Named>>>> = Mutex::new(None);
-    let named = NAMES
+    NAMES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .entry(handle as usize)
         .or_insert_with(|| named(handle))
-        .clone();
-    if let Some(named) = named {
-        add(&named, len, nanos);
-    }
+        .clone()
 }
 
 /// The host's path and the size of the file `handle` reads; `None` for a

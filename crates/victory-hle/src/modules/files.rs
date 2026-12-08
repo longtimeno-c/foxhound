@@ -714,6 +714,9 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    // Where it reads, for `VICTORY_PREFETCH` (off by default) while it counts.
+    // SAFETY: the title's OVERLAPPED block, or none.
+    let at = super::prefetch::active().then(|| unsafe { super::prefetch::offset(file, overlapped) }).flatten();
     let began = std::time::Instant::now();
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
@@ -726,6 +729,9 @@ pub extern "system" fn ReadFile(
     // By file (`VICTORY_READ_STATS=1`, off by default).
     if super::read_stats::on() {
         super::read_stats::add_handle(file, u64::from(len), ns);
+    }
+    if let Some(at) = at {
+        super::prefetch::note_handle(file, at, u64::from(len), ns);
     }
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a

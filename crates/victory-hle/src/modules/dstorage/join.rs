@@ -184,7 +184,7 @@ fn fill(files: &Files, file: usize, (from, to): (u64, u64)) {
     let took = started.elapsed().as_nanos() as u64;
     READING.fetch_add(took, Ordering::Relaxed);
     note_read(len, took);
-    files.note(len, took);
+    files.note(from, len, took);
 }
 
 /// The end of a group: nothing is held any more (the file's object may go, and

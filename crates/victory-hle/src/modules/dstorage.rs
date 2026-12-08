@@ -349,7 +349,8 @@ struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
-    /// The file as `VICTORY_READ_STATS` counts it (named only with it on).
+    /// The file as `VICTORY_READ_STATS` and `VICTORY_PREFETCH` count it
+    /// (named only with one of them on).
     named: Option<super::read_stats::Named>,
 }
 
@@ -362,15 +363,22 @@ impl Files {
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        let named = super::read_stats::on().then(|| super::read_stats::named(first.as_raw_handle())).flatten();
+        let named = (super::read_stats::on() || super::prefetch::active())
+            .then(|| super::read_stats::named(first.as_raw_handle()))
+            .flatten();
         Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, named }
     }
 
-    /// A read of `len` bytes of this file that took `nanos`, for
-    /// `VICTORY_READ_STATS`.
-    fn note(&self, len: usize, nanos: u64) {
+    /// A read of `len` bytes at `offset` of this file that took `nanos`, for
+    /// `VICTORY_READ_STATS` and `VICTORY_PREFETCH`.
+    fn note(&self, offset: u64, len: usize, nanos: u64) {
         if let Some(named) = &self.named {
-            super::read_stats::add(named, len as u64, nanos);
+            if super::read_stats::on() {
+                super::read_stats::add(named, len as u64, nanos);
+            }
+            if super::prefetch::active() {
+                super::prefetch::note(named, offset, len as u64, nanos);
+            }
         }
     }
 
@@ -2097,7 +2105,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let took = started.elapsed().as_nanos() as u64;
     READING.fetch_add(took, Ordering::Relaxed);
     note_read(out.len(), took);
-    files.note(out.len(), took);
+    files.note(request.offset, out.len(), took);
     result
 }
 

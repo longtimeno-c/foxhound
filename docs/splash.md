@@ -81,6 +81,70 @@ A second boot without a restart shows the cached case. If the restart boot still
 does not reach the title's reads and the next step is to read `shaders.rpf` ahead ourselves (a thread that reads it
 once, sequentially, at start, so the cache holds it; about 1 s at the drive's sequential rate).
 
+### Reading ahead: `VICTORY_PREFETCH` (2026-12-07; off, not run with the game yet)
+
+Run 5 (2026-12-07 22:33, `VICTORY_FILE_BUFFERED=1`, `VICTORY_READ_STATS=1`) read `shaders.rpf` 95,491 times in its
+first 30 s, 954 MB, in 1,496 ms in all (0.02 ms a read against 1.41 ms at 22:20), and its first "title ReadFile"
+line came 12 s after the start with 23,266 calls at 20 us. Whether the cache already held the file is not known.
+The 22:20 boot can't have left it there: it read unbuffered, and its unbuffered open throws a file's cached pages
+away (measured below). So either another program read the file in between, or Windows' read-ahead alone keeps up
+with the title once the flags allow it. Only a cold boot can tell, and `VICTORY_PREFETCH` is there in case it
+doesn't keep up.
+
+**What it does** (`crates/victory-hle/src/modules/prefetch.rs`):
+
+- `VICTORY_PREFETCH=auto` (or `1`) learns from the previous boot. For its first `VICTORY_PREFETCH_S` seconds (60),
+  every boot records which 1 MiB pieces of which files the title read, through `ReadFile` (the offset from the
+  OVERLAPPED block or the file pointer) and through DirectStorage. At the end of that time it writes them to
+  `<cache>\prefetch\boot-<title id>.txt` (a text list: size, first MiB, MiB, path). Pieces of which the title read
+  less than an eighth are left out, so a 76 GB archive read here and there is not read whole. Files go in the
+  order the title first read them, each file's pieces in order. The first boot has no list and only learns. A list
+  is written only by a boot that lasts the whole window. A file whose size differs from the list (an update) is
+  left alone.
+- `VICTORY_PREFETCH=<path>;<path>` reads these files whole, in this order. A relative path is taken from the
+  title's folder. Nothing is learned. No title file is named in the code.
+- **The thread:** at the start, before the title runs, a thread below normal priority reads the plan through
+  the cache in sequential reads of up to 4 MiB (`FILE_FLAG_SEQUENTIAL_SCAN`, low I/O priority hint on its
+  handle) and throws the bytes away. The title sees the same bytes as without.
+- **Limits:**
+  - at most `VICTORY_PREFETCH_MB` (1024) MiB;
+  - it stops at the end of the window;
+  - it reads nothing when less than `VICTORY_PREFETCH_FREE_MB` (2048) + the plan's MiB of RAM is available, and
+    stops when available RAM falls under `VICTORY_PREFETCH_FREE_MB`;
+  - it reads nothing without `VICTORY_FILE_BUFFERED=1`. The title's own unbuffered reads would not use the cache,
+    and its unbuffered open would throw the pages away again. It still learns.
+- **Cost when on:** during the window, one file-pointer query and a lookup under a lock per title read. Nothing
+  after the window. With the switch off, one atomic load per read.
+
+**Lines** (all `prefetch:`):
+
+1. at the start: the runs, files and MB planned, and where from (the list, "no list yet", or the files named);
+2. when the reads end: `read ahead <files> files, <MB> MB in <ms> ms (<MB/s>)`, why they stopped early if they
+   did, and how many files changed size or were missing;
+3. at the end of the window: the title's reads in it split three ways, each with its count and microseconds a
+   read: in data read ahead before the read, in planned data not read ahead yet, and elsewhere. The first group's
+   microseconds against the third's show what the reads ahead bought;
+4. `learned <runs> runs, <MB> MB of <files> files for the next boot (<list>)`.
+
+**A cold cache without a restart:** `.\scripts\cold-cache.ps1` (no admin rights, game closed) opens each file of
+the learned lists once for reading with `FILE_FLAG_NO_BUFFERING` and closes it. NTFS keeps a file's cached pages
+coherent with such an open: when no other handle reads the file through the cache, it writes them back and drops
+them. Measured on a 512 MB scratch file on D: (a hard disk): read at 3,845 and 6,557 MB/s from the cache, then
+145 MB/s after the unbuffered open and close, then 6,528 MB/s again. Nothing is written, and the game's files keep
+their bytes and dates. The same open is what the title does without `VICTORY_FILE_BUFFERED`, which is why an
+unbuffered boot leaves nothing in the cache for the next. (Emptying the whole standby list, with RAMMap or
+`NtSetSystemInformation`, needs admin rights. A restart is the other test.)
+
+**The test** (A/B kit preset `prefetch` = `VICTORY_FILE_BUFFERED=1 VICTORY_PREFETCH=auto VICTORY_READ_STATS=1`):
+
+1. One boot with the preset, at least 60 s: it writes the list (line 4).
+2. Quit, `.\scripts\cold-cache.ps1`, then a boot with `file-buffered` plus `VICTORY_READ_STATS=1` (no prefetch).
+   This is the cold boot with only Windows' read-ahead: stage A and the "title ReadFile" microseconds as in "The
+   confirming boot" above. If stage A is under 15 s here, the read-ahead suffices and the switch can stay off.
+3. Quit, `.\scripts\cold-cache.ps1`, then a boot with the preset: stage A, line 2's MB/s, and line 3's first
+   group's microseconds against step 2's.
+4. Once after a real restart, with the preset, to confirm that `cold-cache.ps1` stood for it.
+
 ## The timeline (first reading, 2026-12-02)
 
 Both boots go through the same three stages. Times are from the logs (UTC, as logged).
